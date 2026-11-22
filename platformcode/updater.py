@@ -86,9 +86,25 @@ def check(background=False):
             for c in reversed(commits[:pos]):
                 commit = urllib.urlopen(c['url']).read()
                 commitJson = json.loads(commit)
-                # evitiamo di applicare i merge commit
-                if 'Merge' in commitJson['commit']['message']:
-                    continue
+                
+                # Gestione merge commit
+                parents = commitJson.get('parents', [])
+                if len(parents) > 1:
+                    logger.info('Merge commit rilevato: ' + commitJson['sha'])
+                    logger.info('Sincronizzazione completa del branch ' + branch)
+                    localCommitFile.close()
+                    mergeSha = updateFromZip('Aggiornamento in corso...')
+                    if not mergeSha:
+                        logger.error('Sincronizzazione del merge fallita')
+                        return False, False
+                    c['sha'] = mergeSha
+                    localCommitFile = open(os.path.join(addonDir, trackingFile), 'w+')
+                    changelog += 'Sincronizzazione completa dopo merge\n'
+                    poFilesChanged = True
+                    serviceChanged = True
+                    logger.info('Sincronizzazione completata: ' + mergeSha)
+                    break
+
                 logger.info('aggiornando a ' + commitJson['sha'])
 
                 # major update
