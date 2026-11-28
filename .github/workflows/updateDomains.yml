@@ -26,5 +26,5 @@ jobs:
       uses: actions-js/push@master
       with:
         message: "Aggiornamento domini"
-        branch: "master"
+        branch: "sports"
         github_token: ${{ secrets.API_TOKEN_GITHUB }}
