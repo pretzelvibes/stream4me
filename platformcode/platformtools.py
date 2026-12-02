@@ -1128,9 +1128,18 @@ def play_video(item, strm=False, force_direct=False, autoplay=False):
             xlistitem.setProperty('inputstream' if PY3 else 'inputstreamaddon', 'inputstream.adaptive')
             xlistitem.setProperty('inputstream.adaptive.manifest_type', 'mpd')
             if item.drm and item.license:
-                install_widevine()
-                xlistitem.setProperty("inputstream.adaptive.license_type", item.drm)
-                xlistitem.setProperty("inputstream.adaptive.license_key", item.license)
+                if item.drm == 'org.w3.clearkey':
+                    # ClearKey non richiede il CDM: evitiamo di installare Widevine.
+                    # ISA azzera license_key quando license_type e' ClearKey, quindi
+                    # le chiavi vanno passate con la proprieta' legacy
+                    # "org.w3.clearkey|kid:key[,kid:key...]".
+                    xlistitem.setProperty(
+                        "inputstream.adaptive.drm_legacy",
+                        'org.w3.clearkey|' + item.license)
+                else:
+                    install_widevine()
+                    xlistitem.setProperty("inputstream.adaptive.license_type", item.drm)
+                    xlistitem.setProperty("inputstream.adaptive.license_key", item.license)
                 xlistitem.setMimeType('application/dash+xml')
             if config.get_platform(True)['num_version'] >= 22:
                 xlistitem.setProperty('inputstream.adaptive.common_headers', urllib.urlencode(headers))
@@ -1508,8 +1517,10 @@ def set_player(item, xlistitem, mediaurl, view, strm):
     if item.server == "torrent":
         play_torrent(item, xlistitem, mediaurl)
         return
+
+    player_mode = None
     # If it is a strm file, play is not necessary
-    elif strm:
+    if strm:
         xbmcplugin.setResolvedUrl(int(sys.argv[1]), True, xlistitem)
 
     else:
@@ -1517,6 +1528,19 @@ def set_player(item, xlistitem, mediaurl, view, strm):
             player_mode = item.player_mode
         else:
             player_mode = config.get_setting("player_mode")
+
+        # Item avviato da una lista "playable" (IsPlayable, modalita' Bookmark):
+        # Kodi ha gia' un player esterno sull'item del plugin. Lo risolviamo con
+        # setResolvedUrl invece di aprire un player annidato, altrimenti allo
+        # stop Kodi prova a riprodurre di nuovo l'item del plugin e mostra
+        # "Riproduzione fallita di uno o piu' stream".
+        if getattr(item, 'resolved', False) and player_mode == 1:
+            logger.info('Player Mode: Resolved (Bookmark)')
+            xlistitem.setProperty('StartOffset', '{}'.format(resume_playback(get_played_time(item))))
+            xbmcplugin.setResolvedUrl(int(sys.argv[1]), True, xlistitem)
+            player_mode = None
+
+    if player_mode is not None:
         if (player_mode == 3 and mediaurl.startswith("rtmp")): player_mode = 0
         elif "megacrypter.com" in mediaurl: player_mode = 3
         logger.info("mediaurl=" + mediaurl)

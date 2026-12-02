@@ -1,0 +1,12 @@
+{
+    "id": "streamcorner",
+    "name": "StreamCorner",
+    "active": true,
+    "language": ["*"],
+    "thumbnail": "https://strmcrnr.st/apple-touch-icon.png",
+    "banner": "https://strmcrnr.st/apple-touch-icon.png",
+    "categories": ["live"],
+    "not_active": ["include_in_newest"],
+    "settings": [],
+    "tiny": true
+}

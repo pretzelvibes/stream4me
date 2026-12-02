@@ -1,0 +1,1885 @@
+# -*- coding: utf-8 -*-
+# ------------------------------------------------------------
+# Canale per StreamCorner (strmcrnr.st)
+# ------------------------------------------------------------
+#
+# Il sito non espone API REST "normali": ogni provider (canali, NFL, NBA,
+# Paramount, ...) viene letto da host Cloudflare arbitrari
+# (data.<qualcosa>.workers.dev) con una POST /corner?p=<provider>.
+#
+# Il corpo della richiesta e la risposta sono cifrati due volte:
+#
+#   richiesta esterna: magic(4) + tag(16) + nonce(24) + ct   (modulo WASM)
+#   richiesta interna: magic(4) + iv(8) + tag(12) + ct       (Salsa20/12)
+#   risposta esterna:  magic(4) + tag(16) + nonce(24) + ct   (modulo WASM)
+#   risposta interna:  magic(4) + tag(12) + nonce(8) + ct    (Salsa20/12)
+#
+# La chiave dello strato interno della risposta e' derivata dal contesto
+# della richiesta (token, iv interno, provider, bucket) piu' una costante
+# del sito; vedi _decode().
+#
+# Qui sotto replichiamo esattamente il transport del browser usando un
+# interprete WebAssembly MVP in Python puro (channels/streamcorner_vm.py) e il
+# blob corner.wasm incorporato nell'addon (channels/streamcorner_wasm.py).
+# ------------------------------------------------------------
+
+import binascii
+import base64
+import datetime
+import hashlib
+import json
+import os
+import random
+import re
+import struct
+import sys
+import threading
+import time
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
+
+from core import httptools, support
+from platformcode import logger
+
+try:
+    from channels import streamcorner_vm as _vm
+    from channels import streamcorner_wasm as _wasm
+except Exception:
+    import streamcorner_vm as _vm
+    import streamcorner_wasm as _wasm
+
+host = support.config.get_channel_url().rstrip('/')
+
+# La requests del bundle vive in lib/ (Kodi la aggiunge gia' al path, qui lo
+# facciamo comunque per i test e per gli avvii "non standard").
+_LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'lib')
+if os.path.isdir(_LIB_DIR) and _LIB_DIR not in sys.path:
+    sys.path.append(_LIB_DIR)
+
+UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0')
+
+# ------------------------------------------------------------
+# Costanti del transport (cambiano solo quando il sito ruota le chiavi)
+# ------------------------------------------------------------
+
+_API_KEY = (b'ninjacorner.api.31405378b2e4|7f0d63b18f2b011442e601dbd665a5e2'
+            b'9356b403e89e508907238854fb8722fa')
+_TRANSPORT = b'ninjacorner.transport.89b425de2d'
+_OUTER = b'ninjacorner:req:outer:v4'
+_GUARD = b'ninjacorner:req:guard:v4'
+_RESP_OUTER = b'ninjacorner:outer:v3'
+_RESP_GUARD = b'ninjacorner:guard:v2'
+_TOKEN = (b'ninjacorner.token.2026|28d84e4103bc3a15bb1db2db98cfbd696'
+          b'77947bb186311cbfd4878b9c30af7884cdb4d6479fe977aa51d130bd1f3d3d0')
+
+_INNER_KEY = hashlib.sha256(_API_KEY + _TRANSPORT + _OUTER).digest()
+_OUTER_KEY = b'\x00' * 32
+_BUCKET_SECONDS = 300
+_MAGIC = binascii.unhexlify('9cb29c1d')
+_RESP_MAGIC = binascii.unhexlify('67e6e98c')
+
+_P_IN = 0x800000
+# L'uscita deve stare ben oltre l'ingresso: con 8 KB di distanza le risposte
+# grandi (liste NFL, dettagli evento) sovrascrivevano il buffer d'ingresso e
+# la decifratura WASM falliva.
+_P_OUT = 0x900000
+
+# Host noti: usati solo se il sito non ne pubblica di nuovi.
+_FALLBACK_HOSTS = [
+    'data.gigav.workers.dev',
+    'data.yedmzoa.workers.dev',
+    'data.ngagzipx.workers.dev',
+    'data.miopks.workers.dev',
+    'data.jccldjshj8sw.workers.dev',
+    'data.l0o1afmju0.workers.dev',
+    'data.nibflolsi9.workers.dev',
+    'data.5j181.workers.dev',
+    'data.rim1043.workers.dev',
+    'data.kuig2.workers.dev',
+    'data.senbon001.workers.dev',
+    'data.senbon001-2.workers.dev',
+    'data.senbon002.workers.dev',
+    'data.senbon003.workers.dev',
+    'data.kageyoshi001.workers.dev',
+    'data.silentbyte125.workers.dev',
+    'data.stealthwolf798-69b.workers.dev',
+    'data.redjoy256.workers.dev',
+    'data.anonfox144.workers.dev',
+    'data.cripw4lk000.workers.dev',
+    'data.phamviet444.workers.dev',
+    'data.kanghaerin444.workers.dev',
+    'data.minjikim444.workers.dev',
+    'data.leehyein444.workers.dev',
+    'data.daniellemarsh444.workers.dev',
+]
+
+_HOSTS_TTL = 6 * 3600
+_LIST_TTL = 10 * 60
+_FAIL_TTL = 120
+_HOSTS_CACHE = {'ts': 0.0, 'hosts': []}
+_LIST_CACHE = {'ts': 0.0, 'data': None}
+_FAIL_CACHE = {'ts': 0.0}
+_EXTRA_CACHE = {'ts': 0.0, 'data': None}
+_EVENTS_CACHE = {'ts': 0.0, 'data': None}
+_HOME_CACHE = {'ts': 0.0, 'data': None}
+_EVENT_CACHE = {}
+_EVENT_TTL = 3 * 60
+
+# Provider mostrati nella Home del sito (sezione LIVE).
+_HOME_PROVIDERS = ('admin', 'nfl', 'nba', 'alpha', 'beta', 'charlie', '001')
+
+
+# ============================================================
+# WebAssembly / crittografia
+# ============================================================
+
+_FRAME = {'inst': None}
+_FRAME_LOCK = threading.Lock()
+
+
+def _instance():
+    if _FRAME['inst'] is None:
+        raw = base64.b64decode(_wasm.WASM_B64)
+        module = _vm.Module(raw)
+        inst = _vm.Instance(module, {('env', 'emscripten_notify_memory_growth'): lambda n: None})
+        try:
+            inst.call_export('_initialize')
+        except Exception as exc:
+            logger.error('streamcorner: _initialize wasm: %s' % exc)
+        _FRAME['inst'] = inst
+    return _FRAME['inst']
+
+
+def _crypt(nonce, key, payload, flag1=0, flag2=0):
+    """Wrapper WASM del sito.
+
+    (flag1, flag2) = (0, 0) cifra (richiesta), (1, 1) decifra (risposta).
+    Con flag2=0 l'uscita e' piu' lunga di 32 byte, con flag2=1 piu' corta
+    di 16.
+    """
+    with _FRAME_LOCK:
+        inst = _instance()
+        buf = nonce + key + payload
+        size = len(payload) + (32 if flag2 == 0 else -16)
+        mem = inst.memory
+        mem[_P_IN:_P_IN + len(buf)] = buf
+        mem[_P_OUT:_P_OUT + 65536] = b'\x00' * 65536
+        ret = inst.invoke(2, [_P_IN, len(buf), _P_OUT, max(1, size), flag1, flag2])
+        if ret >= 1 << 31:
+            ret -= 1 << 32
+        if ret < 0 or ret > (1 << 20):
+            logger.error('streamcorner: wasm crypt ha restituito %s' % ret)
+            return b''
+        return bytes(mem[_P_OUT:_P_OUT + ret])
+
+
+def _rotl(value, bits):
+    value &= 0xffffffff
+    return ((value << bits) | (value >> (32 - bits))) & 0xffffffff
+
+
+_SALSA_CONST = (0x61707865, 0x3320646e, 0x79622d32, 0x6b206574)
+
+
+def _salsa20_12_block(key, nonce, counter, _rotl=_rotl, _unpack=struct.unpack,
+                      _pack=struct.pack):
+    const = _SALSA_CONST
+    k = _unpack('<8I', key)
+    n = _unpack('<2I', nonce)
+    x = [0] * 16
+    x[0] = const[0]
+    x[1] = k[0]
+    x[2] = k[1]
+    x[3] = k[2]
+    x[4] = k[3]
+    x[5] = const[1]
+    x[6] = n[0]
+    x[7] = n[1]
+    x[8] = counter & 0xffffffff
+    x[9] = (counter >> 32) & 0xffffffff
+    x[10] = const[2]
+    x[11] = k[4]
+    x[12] = k[5]
+    x[13] = k[6]
+    x[14] = k[7]
+    x[15] = const[3]
+
+    base = list(x)
+    for _ in range(6):
+        x[4] ^= _rotl(x[0] + x[12], 7)
+        x[8] ^= _rotl(x[4] + x[0], 9)
+        x[12] ^= _rotl(x[8] + x[4], 13)
+        x[0] ^= _rotl(x[12] + x[8], 18)
+        x[9] ^= _rotl(x[5] + x[1], 7)
+        x[13] ^= _rotl(x[9] + x[5], 9)
+        x[1] ^= _rotl(x[13] + x[9], 13)
+        x[5] ^= _rotl(x[1] + x[13], 18)
+        x[14] ^= _rotl(x[10] + x[6], 7)
+        x[2] ^= _rotl(x[14] + x[10], 9)
+        x[6] ^= _rotl(x[2] + x[14], 13)
+        x[10] ^= _rotl(x[6] + x[2], 18)
+        x[3] ^= _rotl(x[15] + x[11], 7)
+        x[7] ^= _rotl(x[3] + x[15], 9)
+        x[11] ^= _rotl(x[7] + x[3], 13)
+        x[15] ^= _rotl(x[11] + x[7], 18)
+        x[1] ^= _rotl(x[0] + x[3], 7)
+        x[2] ^= _rotl(x[1] + x[0], 9)
+        x[3] ^= _rotl(x[2] + x[1], 13)
+        x[0] ^= _rotl(x[3] + x[2], 18)
+        x[6] ^= _rotl(x[5] + x[4], 7)
+        x[7] ^= _rotl(x[6] + x[5], 9)
+        x[4] ^= _rotl(x[7] + x[6], 13)
+        x[5] ^= _rotl(x[4] + x[7], 18)
+        x[11] ^= _rotl(x[10] + x[9], 7)
+        x[8] ^= _rotl(x[11] + x[10], 9)
+        x[9] ^= _rotl(x[8] + x[11], 13)
+        x[10] ^= _rotl(x[9] + x[8], 18)
+        x[12] ^= _rotl(x[15] + x[14], 7)
+        x[13] ^= _rotl(x[12] + x[15], 9)
+        x[14] ^= _rotl(x[13] + x[12], 13)
+        x[15] ^= _rotl(x[14] + x[13], 18)
+
+    return _pack('<16I', *[(x[i] + base[i]) & 0xffffffff for i in range(16)])
+
+
+def _salsa20_12_stream(key, nonce, length):
+    out = []
+    total = 0
+    counter = 0
+    while total < length:
+        block = _salsa20_12_block(key, nonce, counter)
+        out.append(block)
+        total += len(block)
+        counter += 1
+    return b''.join(out)[:length]
+
+
+def _xor(left, right):
+    if len(left) != len(right):
+        return bytes(a ^ b for a, b in zip(left, right))
+    return (int.from_bytes(left, 'little') ^
+            int.from_bytes(right, 'little')).to_bytes(len(left), 'little')
+
+
+# ============================================================
+# Transport
+# ============================================================
+
+def _build_body(provider, item_id=None):
+    bucket = int(time.time() * 1000) // (_BUCKET_SECONDS * 1000)
+    token = _TOKEN.decode('utf-8')
+    plain = json.dumps([token, provider, bucket], separators=(',', ':')).encode('utf-8')
+
+    iv = os.urandom(8)
+    cipher = _xor(plain, _salsa20_12_stream(_INNER_KEY, iv, len(plain)))
+    tag = hashlib.sha256(_INNER_KEY + iv + cipher + _GUARD).digest()[:12]
+    inner = _MAGIC + iv + tag + cipher
+
+    nonce = os.urandom(24)
+    outer = _crypt(nonce, _OUTER_KEY, inner, 0, 0)
+    body = _MAGIC + outer[:16] + nonce + outer[16:]
+
+    # Contesto necessario per derivare la chiave dello strato interno
+    # della risposta (lo stesso che ricostruisce il browser).
+    if isinstance(provider, str):
+        provider_b = provider.encode('utf-8')
+    else:
+        provider_b = provider
+    ctx = {
+        'body': body,
+        'token': _TOKEN,
+        'provider': provider_b,
+        'bucket': bucket,
+        'iv': iv,
+    }
+    return body, ctx
+
+
+def _inner_decrypt(inner):
+    if len(inner) < 25:
+        return None
+    iv = inner[4:12]
+    tag = inner[12:24]
+    cipher = inner[24:]
+    plain = _xor(cipher, _salsa20_12_stream(_INNER_KEY, iv, len(cipher)))
+    check = hashlib.sha256(_INNER_KEY + iv + cipher + _GUARD).digest()[:12]
+    if check != tag:
+        logger.error('streamcorner: tag interno non valido')
+        return None
+    return plain
+
+
+def _response_key(ctx):
+    return hashlib.sha256(_API_KEY + _TRANSPORT + ctx['token'] + ctx['iv'] +
+                          ctx['provider'] + struct.pack('>I', ctx['bucket']) +
+                          _RESP_OUTER).digest()
+
+
+def _decode(raw, ctx=None):
+    if not raw:
+        return None
+
+    if raw[:4] != _RESP_MAGIC:
+        # Alcune risposte (o future versioni) possono essere JSON in chiaro.
+        try:
+            return json.loads(raw.decode('utf-8'))
+        except Exception:
+            return None
+
+    if ctx is None or len(raw) < 44:
+        return None
+
+    try:
+        mid = _crypt(raw[20:44], hashlib.sha256(ctx['body']).digest(),
+                     raw[4:20] + raw[44:], 1, 1)
+    except Exception as exc:
+        logger.error('streamcorner: decrypt esterno: %s' % exc)
+        return None
+
+    if len(mid) < 25 or mid[:4] != _RESP_MAGIC:
+        logger.error('streamcorner: envelope risposta non valido')
+        return None
+
+    tag, nonce, cipher = mid[4:16], mid[16:24], mid[24:]
+    key = _response_key(ctx)
+    payload = _xor(cipher, _salsa20_12_stream(key, nonce, len(cipher)))
+    check = hashlib.sha256(key + nonce + cipher + _RESP_GUARD).digest()[:12]
+    if check != tag:
+        logger.error('streamcorner: tag risposta non valido')
+        return None
+
+    try:
+        return json.loads(payload.decode('utf-8'))
+    except Exception as exc:
+        logger.error('streamcorner: JSON non valido: %s' % exc)
+        return None
+
+
+def _post_raw(url, body, headers, timeout=8):
+    """POST binaria: httptools.downloadpage tratta il body come form, qui no."""
+    try:
+        from lib import requests
+        response = requests.post(url, data=body, headers=headers, timeout=timeout, verify=False)
+        return response.status_code, response.content or b''
+    except Exception as exc:
+        logger.error('streamcorner: requests: %s' % exc)
+
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+
+    request = Request(url, data=body, headers=headers)
+    try:
+        response = urlopen(request, timeout=timeout)
+        return response.getcode(), response.read()
+    except HTTPError as exc:
+        return exc.code, exc.read()
+    except Exception as exc:
+        logger.error('streamcorner: urllib: %s' % exc)
+        return 0, b''
+
+
+def _discover_hosts():
+    """Gli host data.* ruotano: li leggiamo dagli asset del sito."""
+    found = []
+    try:
+        page = httptools.downloadpage(host + '/channels',
+                                      headers={'User-Agent': UA}, timeout=15)
+        html = page.data or ''
+    except Exception as exc:
+        logger.error('streamcorner: pagina canali: %s' % exc)
+        return found
+
+    scripts = []
+    for name in re.findall(r'/assets/([A-Za-z0-9_-]+\.js)', html):
+        if name not in scripts:
+            scripts.append(name)
+
+    for name in scripts[:4]:
+        try:
+            asset = httptools.downloadpage(host + '/assets/' + name,
+                                           headers={'User-Agent': UA,
+                                                    'Referer': host + '/channels'},
+                                           timeout=20)
+            text = asset.data or ''
+        except Exception:
+            continue
+        for item in re.findall(r'([A-Za-z0-9][A-Za-z0-9.-]*\.workers\.dev)', text):
+            if item.startswith('data.') and item not in found:
+                found.append(item)
+        if len(found) >= 5:
+            break
+
+    return found
+
+
+def _hosts(force=False):
+    now = time.time()
+    if not force and _HOSTS_CACHE['hosts'] and now - _HOSTS_CACHE['ts'] < _HOSTS_TTL:
+        return list(_HOSTS_CACHE['hosts'])
+
+    discovered = _discover_hosts()
+    hosts = discovered or list(_FALLBACK_HOSTS)
+    random.shuffle(hosts)
+    _HOSTS_CACHE['hosts'] = hosts
+    _HOSTS_CACHE['ts'] = now
+    logger.info('streamcorner: %d host data disponibili' % len(hosts))
+    return list(hosts)
+
+
+def _provider(provider, item_id=None, refresh_hosts=False):
+    """Legge un provider (/corner?p=...) provando piu' host data."""
+    body, ctx = _build_body(provider, item_id)
+    path = '/corner?p=' + provider
+    if item_id not in (None, ''):
+        path += '&id=' + quote(str(item_id))
+
+    headers = {
+        'User-Agent': UA,
+        'Accept': 'application/octet-stream',
+        'Content-Type': 'text/plain',
+        'Origin': host,
+        'Referer': host + '/',
+    }
+
+    now = time.time()
+    if not refresh_hosts and now - _FAIL_CACHE['ts'] < _FAIL_TTL:
+        # Il servizio era gia' irraggiungibile poco fa: non tempestare gli host.
+        logger.info('streamcorner: servizio in errore, salto il tentativo')
+        return None
+
+    def _try(data_hosts):
+        for data_host in data_hosts:
+            url = 'https://' + data_host + path
+            code, raw = _post_raw(url, body, headers)
+            if code == 200 and raw:
+                parsed = _decode(raw, ctx)
+                if parsed is not None:
+                    return parsed
+            logger.error('streamcorner: %s -> %s %s' % (data_host, code, (raw or b'')[:60]))
+            if code == 404 or (code == 403 and b'Invalid request' in (raw or b'')):
+                # Errore del backend, non dell'host: inutile provarne altri.
+                return None
+        return None
+
+    hosts = _hosts(refresh_hosts)
+    parsed = _try(hosts[:2])
+    if parsed is None and not refresh_hosts:
+        # Gli host in cache potrebbero essere stati dismessi: rileggiamo gli asset.
+        parsed = _try([h for h in _hosts(True) if h not in hosts[:2]][:2])
+    if parsed is None:
+        _FAIL_CACHE['ts'] = time.time()
+        logger.error('streamcorner: provider %s non disponibile' % provider)
+    return parsed
+
+
+def _channel_list():
+    now = time.time()
+    if _LIST_CACHE['data'] is not None and now - _LIST_CACHE['ts'] < _LIST_TTL:
+        return _LIST_CACHE['data']
+
+    data = _provider('channels')
+    if data is not None:
+        _FAIL_CACHE['ts'] = 0
+        _LIST_CACHE['data'] = data
+        _LIST_CACHE['ts'] = now
+    return data
+
+
+def _extra_list():
+    """Elenco degli eventi live extra (dizionario gruppo -> lista)."""
+    now = time.time()
+    if _EXTRA_CACHE['data'] is not None and now - _EXTRA_CACHE['ts'] < _LIST_TTL:
+        return _EXTRA_CACHE['data']
+
+    data = _provider('extra')
+    if data is not None:
+        _FAIL_CACHE['ts'] = 0
+        _EXTRA_CACHE['data'] = data
+        _EXTRA_CACHE['ts'] = now
+    return data
+
+
+def _event_detail(stream_id, provider='extra'):
+    """Dettaglio di un evento, con cache breve per (provider, stream_id)."""
+    now = time.time()
+    key = (provider, stream_id)
+    cached = _EVENT_CACHE.get(key)
+    if cached and now - cached[0] < _EVENT_TTL:
+        return cached[1]
+
+    data = _provider(provider, stream_id)
+    if data is not None:
+        _EVENT_CACHE[key] = (now, data)
+    return data
+
+
+_TEAM_SPLIT_RE = re.compile(r'\s+(?:vs\.?|@|at)\s+|\s+-\s+', re.I)
+
+
+def _event_key(entry):
+    """Chiave per unire lo stesso evento offerto da provider diversi.
+
+    I vari gruppi "extra" usano nomi tipo "A vs B", "B at A" o "A - B":
+    normalizziamo le squadre quando ci sono, altrimenti il nome.
+    """
+    home = (entry.get('home_team') or '').strip().lower()
+    away = (entry.get('away_team') or '').strip().lower()
+    if home and away:
+        return u'teams:' + u'|'.join(sorted([home, away]))
+
+    name = (entry.get('event_name') or '').strip().lower()
+    parts = [p.strip() for p in _TEAM_SPLIT_RE.split(name) if p.strip()]
+    if len(parts) > 1:
+        return u'teams:' + u'|'.join(sorted(parts))
+    return u'name:' + name
+
+
+_TIME_ET_RE = re.compile(
+    r'^\s*(\d{1,2})/(\d{1,2})/(\d{2,4})\s+'
+    r'(\d{1,2}):(\d{2})\s*([AaPp][Mm])\s*ET\s*$')
+
+
+def _us_dst(year, month, day):
+    """True se la data cade nell'ora legale USA (EDT)."""
+    if month < 3 or month > 11:
+        return False
+    if 3 < month < 11:
+        return True
+    if month == 3:
+        # seconda domenica di marzo
+        first_weekday = datetime.date(year, 3, 1).weekday()
+        first_sunday = 1 + (6 - first_weekday) % 7
+        return day >= first_sunday + 7
+    # novembre: prima domenica
+    first_weekday = datetime.date(year, 11, 1).weekday()
+    first_sunday = 1 + (6 - first_weekday) % 7
+    return day < first_sunday
+
+
+def _et_to_epoch(text):
+    """Converte "12/01/26 08:30PM ET" in epoch UTC."""
+    match = _TIME_ET_RE.match(text or '')
+    if not match:
+        return 0
+    month, day, year, hour, minute, ampm = match.groups()
+    month, day, year = int(month), int(day), int(year)
+    if year < 100:
+        year += 2000
+    hour, minute = int(hour), int(minute)
+    if ampm.lower() == 'pm' and hour != 12:
+        hour += 12
+    elif ampm.lower() == 'am' and hour == 12:
+        hour = 0
+    offset = -4 if _us_dst(year, month, day) else -5
+    try:
+        value = datetime.datetime(
+            year, month, day, hour, minute,
+            tzinfo=datetime.timezone(datetime.timedelta(hours=offset)))
+        return int(value.timestamp())
+    except Exception:
+        return 0
+
+
+def _event_start(entry):
+    """Inizio evento in epoch, provando tutti i campi disponibili."""
+    for key in ('start_time', 'start_timestamp', 'timestamp'):
+        value = entry.get(key)
+        if value:
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                pass
+    text = (entry.get('time_utc') or entry.get('game_timestamp') or '').strip()
+    if text:
+        try:
+            parsed = datetime.datetime.fromisoformat(
+                text.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            return int(parsed.timestamp())
+        except Exception:
+            pass
+    return _et_to_epoch(entry.get('time_et') or entry.get('time'))
+
+
+def _event_end(entry):
+    """Fine evento in epoch, se il provider la fornisce."""
+    for key in ('end_time', 'end_timestamp'):
+        value = entry.get(key)
+        if value:
+            try:
+                return int(float(value))
+            except (TypeError, ValueError):
+                pass
+    return 0
+
+
+def _extra_events():
+    """Eventi live aggregati per evento, con tutte le sorgenti dei gruppi."""
+    now = time.time()
+    if _EVENTS_CACHE['data'] is not None and now - _EVENTS_CACHE['ts'] < _LIST_TTL:
+        return _EVENTS_CACHE['data']
+
+    data = _extra_list()
+    if data is None:
+        return None
+
+    events = {}
+    order = []
+    for group in sorted(data):
+        entries = data.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            stream_id = entry.get('stream_id')
+            if not stream_id:
+                continue
+
+            key = _event_key(entry)
+            if key not in events:
+                events[key] = {
+                    'key': key,
+                    'name': entry.get('event_name') or '',
+                    'home_team': entry.get('home_team') or '',
+                    'away_team': entry.get('away_team') or '',
+                    'category': entry.get('category') or '',
+                    'league': entry.get('league') or '',
+                    'poster': entry.get('poster') or entry.get('hero_thumbnail') or '',
+                    'start_time': _event_start(entry),
+                    'end_time': entry.get('end_time') or 0,
+                    'time_et': entry.get('time_et') or '',
+                    'sources': [],
+                }
+                order.append(key)
+
+            event = events[key]
+            if not event.get('home_team'):
+                event['home_team'] = entry.get('home_team') or ''
+            if not event.get('away_team'):
+                event['away_team'] = entry.get('away_team') or ''
+            if not event['poster']:
+                event['poster'] = entry.get('poster') or entry.get('hero_thumbnail') or ''
+            if not event['league']:
+                event['league'] = entry.get('league') or ''
+            if not event['start_time']:
+                event['start_time'] = _event_start(entry)
+            if not event['end_time']:
+                event['end_time'] = entry.get('end_time') or 0
+
+            event['sources'].append({
+                'provider': 'extra',
+                'group': group,
+                'stream_id': stream_id,
+                'name': entry.get('event_name') or '',
+            })
+
+    result = [events[key] for key in order]
+    _EVENTS_CACHE['data'] = result
+    _EVENTS_CACHE['ts'] = now
+    return result
+
+
+# Categorie che non sono eventi sportivi (canali 24/7 e simili).
+_NON_SPORT_CATEGORIES = (
+    '24/7 STREAMS', 'TV SHOWS', 'ENTERTAINMENT', 'MOVIES', 'NEWS', 'MUSIC')
+
+# Stessa finestra usata dal filtro LIVE della Home del sito: un evento e'
+# considerato in corso se iniziato da al massimo 3h30m (o se il testo dice
+# esplicitamente LIVE).
+_HOME_LIVE_WINDOW = 12600
+_HOME_STATUS_RANK = {'live': 3, 'soon': 2, 'unknown': 1, 'ended': 0}
+
+_TEAM_NOISE = set((
+    'vs', 'v', 'at', 'the', 'of', 'and', 'fc', 'afc', 'nfc', 'club',
+    'de', 'del', 'la', 'el', 'vs.', 'match'))
+
+
+def _team_tokens(text):
+    """Parole significative di una squadra, per unire nomi abbreviati."""
+    text = unicodedata.normalize('NFKD', text or '')
+    text = text.encode('ascii', 'ignore').decode('ascii').lower()
+    text = re.sub(r'[^0-9a-z]+', ' ', text)
+    return set(word for word in text.split()
+               if word and word not in _TEAM_NOISE and not word.isdigit())
+
+
+def _event_teams(event):
+    """Le due squadre dell'evento come insiemi di parole."""
+    home = (event.get('home_team') or '').strip()
+    away = (event.get('away_team') or '').strip()
+    if home and away:
+        return [_team_tokens(away), _team_tokens(home)]
+    name = event.get('name') or event.get('event_name') or ''
+    parts = [part.strip() for part in _TEAM_SPLIT_RE.split(name)
+             if part.strip()]
+    if len(parts) >= 2:
+        return [_team_tokens(parts[0]), _team_tokens(parts[1])]
+    return []
+
+
+def _teams_match(one, two):
+    """True se due nomi di squadra indicano la stessa squadra."""
+    if not one or not two:
+        return False
+    if one <= two or two <= one:
+        return True
+    shared = len(one & two)
+    union = len(one | two)
+    return shared >= 2 and union and float(shared) / union >= 0.5
+
+
+def _events_match(one, two):
+    """True se due eventi sono la stessa partita, anche con nomi diversi."""
+    start_one = one.get('start_time') or 0
+    start_two = two.get('start_time') or 0
+    if not start_one or not start_two:
+        return False
+    if abs(start_one - start_two) > 20 * 60:
+        return False
+    teams_one = _event_teams(one)
+    teams_two = _event_teams(two)
+    if len(teams_one) < 2 or len(teams_two) < 2:
+        return False
+    # Home/away possono essere invertiti tra provider diversi.
+    return ((_teams_match(teams_one[0], teams_two[0]) and
+             _teams_match(teams_one[1], teams_two[1])) or
+            (_teams_match(teams_one[0], teams_two[1]) and
+             _teams_match(teams_one[1], teams_two[0])))
+
+
+def _home_list():
+    """Liste grezze dei provider della Home, lette in parallelo."""
+    now = time.time()
+    if _HOME_CACHE['data'] is not None and now - _HOME_CACHE['ts'] < _LIST_TTL:
+        return _HOME_CACHE['data']
+
+    # Una sola lettura degli host: evita che i thread facciano discovery
+    # concorrente.
+    _hosts()
+
+    def _fetch(provider):
+        try:
+            return provider, _provider(provider)
+        except Exception as exc:
+            logger.error('streamcorner: home %s: %s' % (provider, exc))
+            return provider, None
+
+    data = {}
+    with ThreadPoolExecutor(max_workers=len(_HOME_PROVIDERS)) as pool:
+        for provider, entries in pool.map(_fetch, _HOME_PROVIDERS):
+            if isinstance(entries, list) and entries:
+                data[provider] = entries
+
+    if data:
+        _FAIL_CACHE['ts'] = 0
+        _HOME_CACHE['data'] = data
+        _HOME_CACHE['ts'] = now
+        return data
+    return _HOME_CACHE['data'] or {}
+
+
+def _is_sport_entry(entry, provider):
+    """True se la categoria rappresenta un evento sportivo."""
+    category = (entry.get('category') or '').strip().upper()
+    if provider == 'nba' and not category:
+        # Il provider NBA non espone la categoria: sono tutte partite.
+        return True
+    if not category:
+        return False
+    return category not in _NON_SPORT_CATEGORIES
+
+
+def _home_status(entry, now=None):
+    """Stato live con la stessa regola del filtro LIVE della Home.
+
+    'live', 'soon', 'ended' oppure 'unknown'.
+    """
+    now = now or time.time()
+    start = _event_start(entry)
+    end = _event_end(entry)
+
+    if start:
+        if now < start - 60:
+            return 'soon'
+        if end and now > end:
+            return 'ended'
+        if end and now >= start - 60:
+            return 'live'
+
+    status = str(entry.get('game_status') or entry.get('status') or
+                 entry.get('time') or '').strip().lower()
+    if 'final' in status or 'finished' in status:
+        return 'ended'
+
+    stage = str(entry.get('event_stage') or entry.get('airing_type')
+                or '').strip().lower()
+    live_words = ('qtr', 'quarter', 'half', 'live', 'in progress',
+                  'q1', 'q2', 'q3', 'q4', 'ot')
+    if (stage == 'live' or status == 'in' or
+            any(word in status for word in live_words)):
+        return 'live'
+    if (entry.get('live') is True or entry.get('is_live') is True or
+            entry.get('is_listing_live') is True):
+        return 'live'
+
+    text = str(entry.get('time_et') or entry.get('time') or '').strip()
+    if 'live' in text.lower():
+        return 'live'
+
+    if start:
+        diff = now - start
+        if diff < -60:
+            return 'soon'
+        if diff <= _HOME_LIVE_WINDOW:
+            return 'live'
+        return 'ended'
+    return 'unknown'
+
+
+def _home_event(entry, provider, now):
+    """Normalizza una entry di un provider Home in un evento comune."""
+    stream_id = entry.get('stream_id') or entry.get('game_id')
+    if stream_id in (None, ''):
+        return None
+    stream_id = str(stream_id).strip()
+    if not stream_id or not _is_sport_entry(entry, provider):
+        return None
+    if _is_vip(entry):
+        return None
+
+    name = (entry.get('event_name') or entry.get('title') or '').strip()
+    home = (entry.get('home_team') or '').strip()
+    away = (entry.get('away_team') or '').strip()
+    if not name and home and away:
+        name = '%s vs %s' % (away, home)
+    if not name:
+        return None
+
+    category = (entry.get('category') or '').strip()
+    if not category and provider == 'nba':
+        category = 'BASKETBALL'
+
+    return {
+        'key': _event_key(entry),
+        'name': name,
+        'home_team': home,
+        'away_team': away,
+        'category': category,
+        'league': entry.get('league') or '',
+        'poster': entry.get('poster') or entry.get('hero_thumbnail') or '',
+        'start_time': _event_start(entry),
+        'end_time': _event_end(entry),
+        'time_et': entry.get('time_et') or entry.get('time') or '',
+        'status': _home_status(entry, now),
+        'sources': [{
+            'provider': provider,
+            'stream_id': stream_id,
+            'name': name,
+        }],
+    }
+
+
+def _merge_event(target, event):
+    """Unisce due eventi uguali mantenendo lo stato piu' favorevole."""
+    if (_HOME_STATUS_RANK.get(event.get('status'), 0) >
+            _HOME_STATUS_RANK.get(target.get('status'), 0)):
+        target['status'] = event.get('status')
+    # Preferisci il nome piu' completo (es. "Calgary Flames" a "Flames").
+    if len(event.get('name') or '') > len(target.get('name') or ''):
+        target['name'] = event.get('name')
+    for field in ('poster', 'league', 'time_et', 'category',
+                  'home_team', 'away_team'):
+        if not target.get(field) and event.get(field):
+            target[field] = event[field]
+    start = event.get('start_time') or 0
+    if start and (not target.get('start_time') or start < target['start_time']):
+        target['start_time'] = start
+    if not target.get('end_time') and event.get('end_time'):
+        target['end_time'] = event['end_time']
+    for source in event.get('sources') or []:
+        if not any(s.get('provider') == source.get('provider') and
+                   s.get('stream_id') == source.get('stream_id')
+                   for s in target['sources']):
+            target['sources'].append(source)
+
+
+def _home_events():
+    """Eventi sportivi Home, arricchiti con le sorgenti della scheda Extra."""
+    data = _home_list()
+    if not data:
+        return None
+
+    now = time.time()
+    merged = []
+    for provider in _HOME_PROVIDERS:
+        for entry in data.get(provider) or []:
+            if not isinstance(entry, dict):
+                continue
+            event = _home_event(entry, provider, now)
+            if event is None:
+                continue
+            target = None
+            for candidate in merged:
+                if _events_match(candidate, event):
+                    target = candidate
+                    break
+            if target is None:
+                merged.append(event)
+            else:
+                _merge_event(target, event)
+
+    # Gli eventi Home possono usare anche le sorgenti gia' presenti in Extra.
+    extra = _extra_events()
+    if extra:
+        for extra_event in extra:
+            target = None
+            for candidate in merged:
+                if _events_match(candidate, extra_event):
+                    target = candidate
+                    break
+            if target is None:
+                continue
+            for source in extra_event.get('sources') or []:
+                stream_id = source.get('stream_id')
+                if not stream_id:
+                    continue
+                provider = source.get('provider') or 'extra'
+                if any(s.get('provider') == provider and
+                       s.get('stream_id') == stream_id
+                       for s in target['sources']):
+                    continue
+                target['sources'].append({
+                    'provider': provider,
+                    'group': source.get('group') or '',
+                    'stream_id': stream_id,
+                    'name': source.get('name') or target['name'],
+                })
+
+    return merged
+
+
+# Durata plausibile (secondi) usata quando il provider non fornisce end_time,
+# per non mostrare come "in diretta" eventi iniziati molte ore prima.
+_EVENT_DURATIONS = {
+    'soccer': 3 * 3600,
+    'basketball': 3 * 3600,
+    'ice hockey': 3 * 3600,
+    'football': 3 * 3600 + 30 * 60,
+    'baseball': 3 * 3600 + 30 * 60,
+    'snooker': 4 * 3600,
+    'tennis': 5 * 3600,
+    'cricket': 7 * 3600,
+    'golf': 7 * 3600,
+}
+_EVENT_DEFAULT_DURATION = 3 * 3600
+_EVENT_GRACE = 15 * 60
+
+
+def _event_duration(event):
+    category = (event.get('category') or '').strip().lower()
+    return _EVENT_DURATIONS.get(category, _EVENT_DEFAULT_DURATION)
+
+
+def _event_status(event):
+    """'live', 'soon', 'unknown' oppure 'ended' se l'evento e' finito."""
+    now = time.time()
+    start = event.get('start_time') or 0
+    end = event.get('end_time') or 0
+    if not start:
+        return 'unknown'
+    if now < start - 900:
+        return 'soon'
+    limit = end if end else start + _event_duration(event)
+    if now > limit + _EVENT_GRACE:
+        return 'ended'
+    return 'live'
+
+
+def _notify(message):
+    try:
+        from platformcode import platformtools
+        platformtools.dialog_notification('StreamCorner', message)
+    except Exception:
+        pass
+
+
+# ============================================================
+# Parsing (schema non documentato: si adatta a piu' forme)
+# ============================================================
+
+_NAME_KEYS = ('event_name', 'name', 'title', 'channel_name', 'channelName',
+              'channel', 'label', 'event', 'game')
+_SOURCE_KEYS = ('source_name', 'sourceName', 'server', 'source', 'quality',
+                'host', 'provider', 'type', 'label')
+_ID_KEYS = ('stream_id', 'streamId', 'channel_id', 'channelId', 'id', 'slug', 'key')
+_LOGO_KEYS = ('logo', 'logo_url', 'logoUrl', 'image', 'image_url', 'imageUrl',
+              'icon', 'poster', 'poster_url', 'thumbnail', 'thumb')
+_PLOT_KEYS = ('description', 'plot', 'summary', 'synopsis', 'subtitle', 'category')
+
+# Le sorgenti del sito non sono URL diretti ma player embed con un token
+# (?p=<base32>). Il token e' il JSON {"name","stream_url","keys"} cifrato con
+# una XOR su chiave fissa e uno shift additivo: decodificarlo in Python evita
+# di eseguire il JavaScript offuscato della pagina.
+_EMBED_KEY = b'0000@streamcorner@0000'
+_EMBED_SALT = 0x4b
+
+_IMAGE_EXT_RE = re.compile(r'\.(?:png|jpe?g|webp|gif|svg|ico|bmp|avif)(?:$|[?#])', re.I)
+# Proxy di immagini (wsrv.nl, serveproxy...) che nascondono l'estensione vera
+# nel parametro url=: non sono mai sorgenti riproducibili.
+_IMAGE_PROXY_RE = re.compile(
+    r'(?:wsrv\.nl|images\.weserv\.nl|serveproxy\.com|imageproxy|/img\?|/image\?)',
+    re.I)
+
+
+def _is_image_url(url):
+    """True se l'URL punta a un'immagine (anche via proxy con query)."""
+    if _IMAGE_EXT_RE.search(url):
+        return True
+    if _IMAGE_PROXY_RE.search(url):
+        return True
+    # Estensione nascosta nel parametro url= (percent-encoded o meno).
+    match = re.search(r'[?&](?:url|src|image)=([^&]+)', url, re.I)
+    if match:
+        if _IMAGE_EXT_RE.search(unquote(match.group(1))):
+            return True
+    return False
+
+# Le sorgenti DASH sono ClearKey (kid:key): inputstream.adaptive le decifra
+# senza CDM, quindi le teniamo (a differenza di Widevine). Se un dispositivo
+# non le supporta, l'HLS in chiaro resta comunque disponibile.
+_ALLOW_CLEARKEY = True
+_CLEARKEY_DRM = 'org.w3.clearkey'
+
+_VIP_KEYS = ('vip', 'is_vip', 'isVip', 'vip_only', 'vipOnly', 'premium',
+             'is_premium', 'isPremium', 'patron', 'members_only', 'membersOnly',
+             'locked', 'protected')
+_TIER_KEYS = ('access', 'tier', 'badge', 'plan', 'source_type', 'sourceType', 'label', 'tag')
+
+_URL_RE = re.compile(r'^https?://[^\s<>"\']+$', re.I)
+
+
+def _first(data, keys, stringify=False):
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if stringify and isinstance(value, (int, float)):
+            return str(int(value))
+    return ''
+
+
+def _is_url(value):
+    return bool(_URL_RE.match(value))
+
+
+def _is_vip(data):
+    for key in _VIP_KEYS:
+        value = data.get(key)
+        if value is True:
+            return True
+        if isinstance(value, (int, float)) and value == 1:
+            return True
+        if isinstance(value, str) and value.strip().lower() in (
+                'true', '1', 'yes', 'vip', 'premium', 'only'):
+            return True
+    for key in _TIER_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and 'vip' in value.lower():
+            return True
+    return False
+
+
+def _playable(url):
+    low = url.lower()
+    if '.mpd' in low.split('?')[0]:
+        return False
+    for word in ('widevine', 'cenc', 'playready', 'drm'):
+        if word in low:
+            return False
+    return True
+
+
+def _decode_token(token):
+    """Decodifica il parametro ?p= degli embed in {name, stream_url, keys}.
+
+    Il token e' base32 di ((char ^ key[i%22]) + 0x4b) & 0xff: nessun JS.
+    """
+    token = (token or '').strip()
+    if not token:
+        return None
+    try:
+        raw = base64.b32decode(token.upper() + '=' * ((-len(token)) % 8))
+    except Exception:
+        return None
+
+    key = bytearray(_EMBED_KEY)
+    size = len(key)
+    clear = bytearray(len(raw))
+    for index, value in enumerate(bytearray(raw)):
+        clear[index] = ((value - _EMBED_SALT) & 0xff) ^ key[index % size]
+
+    try:
+        data = json.loads(clear.decode('utf-8'))
+    except Exception as exc:
+        logger.error('streamcorner: token embed non valido: %s' % exc)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _embed_token(url):
+    if 'p=' not in url:
+        return ''
+    return url.split('p=', 1)[1].split('&', 1)[0]
+
+
+def _entries(data):
+    """Estrae la lista di canali da una risposta di forma sconosciuta."""
+    if isinstance(data, list):
+        return [entry for entry in data if isinstance(entry, dict)]
+    if not isinstance(data, dict):
+        return []
+
+    for key in ('channels', 'data', 'items', 'results', 'list', 'streams',
+                'events', 'games'):
+        value = data.get(key)
+        if isinstance(value, list):
+            entries = [entry for entry in value if isinstance(entry, dict)]
+            if entries:
+                return entries
+        elif isinstance(value, dict):
+            entries = _entries(value)
+            if entries:
+                return entries
+
+    collected = []
+    _collect_entries(data, collected, 0)
+    return collected
+
+
+def _collect_entries(obj, out, depth):
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        if _first(obj, _NAME_KEYS) or _first(obj, _ID_KEYS, stringify=True):
+            out.append(obj)
+            return
+        for value in obj.values():
+            _collect_entries(value, out, depth + 1)
+    elif isinstance(obj, list):
+        for value in obj:
+            _collect_entries(value, out, depth + 1)
+
+
+def _walk_streams(obj, out, label='', vip=False, depth=0):
+    """Raccoglie tutte le URL http(s) con l'etichetta del dizionario vicino."""
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        local_label = _first(obj, _NAME_KEYS)
+        local_label = local_label or _first(obj, _SOURCE_KEYS)
+        local_vip = vip or _is_vip(obj)
+        for key, value in obj.items():
+            if isinstance(value, str) and _is_url(value):
+                if _is_image_url(value):
+                    # poster/loghi: non sono sorgenti riproducibili
+                    continue
+                out.append({'name': local_label or label or key,
+                            'url': value,
+                            'vip': local_vip})
+            else:
+                _walk_streams(value, out, local_label or label, local_vip, depth + 1)
+    elif isinstance(obj, list):
+        for value in obj:
+            _walk_streams(value, out, label, vip, depth + 1)
+
+
+def _streams(data, include_drm=None):
+    # include_drm=None  -> solo sorgenti riproducibili ora (chiaro o ClearKey)
+    # include_drm=True  -> includi anche i .mpd protetti senza chiavi (solo DRM)
+    # include_drm=False -> escludi qualsiasi sorgente DRM
+    found = []
+    _walk_streams(data, found, '', False, 0)
+
+    streams = []
+    seen = set()
+    for entry in found:
+        raw_url = entry['url']
+        url = raw_url
+        name = entry['name']
+        keys = ''
+        embed = ''
+
+        token = _embed_token(raw_url)
+        if token:
+            config = _decode_token(token)
+            if config is None:
+                continue
+            embed = raw_url
+            url = (config.get('stream_url') or '').strip()
+            keys = (config.get('keys') or '').strip()
+            if not name or name == 'embed_url':
+                name = (config.get('name') or '').strip() or name
+
+        if not url or not _is_url(url):
+            continue
+        is_dash = '.mpd' in url.lower().split('?')[0]
+        drm = bool(keys) or not _playable(url)
+        if entry['vip']:
+            continue
+        if drm:
+            if include_drm is False:
+                continue
+            if include_drm is None:
+                # Riproducibile solo se e' un DASH con chiavi ClearKey.
+                if not (is_dash and keys and _ALLOW_CLEARKEY):
+                    continue
+        if url in seen:
+            continue
+        seen.add(url)
+        streams.append({'name': name, 'url': url, 'embed': embed, 'vip': False,
+                        'drm': drm, 'keys': keys})
+    return streams
+
+
+def _play_url(stream):
+    """URL da passare a findvideos: l'embed originale (con token) se c'e'."""
+    return stream.get('embed') or stream['url']
+
+
+# ============================================================
+# Risoluzione degli embed degli eventi live
+# ============================================================
+#
+# Gli eventi "extra" non usano il token dei canali 24/7: ogni provider ha il
+# proprio player. Qui seguiamo la catena di iframe e riconosciamo i formati
+# gia' visti (HLS diretto, playbackURL offuscato, player Clappr con segmenti
+# PNG). Quando la sorgente e' direttamente riproducibile la passiamo a Kodi,
+# altrimenti mostriamo un avviso invece di un errore.
+
+_MEDIA_EXT_RE = re.compile(r'\.(?:m3u8|mpd|ts|mp4)$', re.I)
+_MEDIA_URL_RE = re.compile(
+    r'https?://[^\s"\'<>\\]+\.(?:m3u8|mpd|ts|mp4)(?:\?[^\s"\'<>\\]*)?', re.I)
+_IFRAME_RE = re.compile(r'<iframe[^>]+src=["\']([^"\']+)["\']', re.I)
+_JSON_SOURCE_RE = re.compile(r'"source"\s*:\s*"([^"]+)"')
+_JS_SOURCE_RE = re.compile(r'\b(?:source|file|src)\s*:\s*["\']([^"\']+)["\']', re.I)
+
+
+def _origin(url):
+    parts = urlparse(url)
+    if not parts.scheme or not parts.netloc:
+        return ''
+    return '%s://%s' % (parts.scheme, parts.netloc)
+
+
+def _looks_media(url):
+    try:
+        path = urlparse(url).path
+    except Exception:
+        path = url.split('?')[0]
+    return bool(_MEDIA_EXT_RE.search(path or ''))
+
+
+def _fetch_text(url, referer, timeout=15):
+    try:
+        page = httptools.downloadpage(
+            url,
+            headers={'User-Agent': UA, 'Referer': referer or _origin(url) + '/',
+                     'Accept': 'text/html,application/xhtml+xml,*/*'},
+            timeout=timeout, alfa_s=True, ignore_response_code=True)
+        code = getattr(page, 'code', 0)
+        if isinstance(code, int) and code >= 400:
+            logger.error('streamcorner: embed %s -> HTTP %s' % (url[:80], code))
+            return ''
+        data = page.data or ''
+    except Exception as exc:
+        logger.error('streamcorner: embed %s: %s' % (url[:80], exc))
+        return ''
+    if isinstance(data, bytes):
+        try:
+            data = data.decode('utf-8', 'replace')
+        except Exception:
+            data = ''
+    return data or ''
+
+
+def _media_ok(url, referer):
+    """Verifica veloce che il flusso risponda davvero al nostro client.
+
+    Evita di passare a Kodi URL che il server rifiuta (403/connection closed),
+    che altrimenti produrrebbero un errore di riproduzione.
+    """
+    try:
+        page = httptools.downloadpage(
+            url,
+            headers={'User-Agent': UA, 'Referer': referer or _origin(url) + '/',
+                     'Accept': '*/*'},
+            timeout=12, alfa_s=True, ignore_response_code=True)
+    except Exception as exc:
+        logger.error('streamcorner: media %s: %s' % (url[:80], exc))
+        return False
+
+    code = getattr(page, 'code', 0)
+    data = getattr(page, 'data', '') or ''
+    if isinstance(code, int) and code >= 400:
+        return False
+    if not data:
+        return False
+
+    if url.split('?')[0].lower().endswith('.m3u8'):
+        if isinstance(data, bytes):
+            data = data.decode('utf-8', 'replace')
+        return '#EXTM3U' in data
+    return True
+
+
+def _decode_playback_url(html):
+    """Ricostruisce il playbackURL offuscato di streamxhd1 (base64 + shift)."""
+    if 'playbackURL' not in html:
+        return ''
+    match = re.search(
+        r'playbackURL\s*=\s*""\s*,\s*(\w+)\s*=\s*\[\][^;]*;\s*\1\s*=\s*(\[\[.*?\]\]);',
+        html, re.S)
+    if not match:
+        return ''
+    items = re.findall(r'\[\s*(\d+)\s*,\s*"([^"]+)"\s*\]', match.group(2))
+    kmatch = re.search(r'var\s+k\s*=\s*(\w+)\(\)\s*\+\s*(\w+)\(\)', html)
+    if not items or not kmatch:
+        return ''
+
+    total = 0
+    for name in kmatch.groups():
+        fmatch = re.search(
+            r'function\s+' + re.escape(name) + r'\s*\(\s*\)\s*\{\s*return\s+(\d+)\s*;?\s*\}',
+            html)
+        if not fmatch:
+            return ''
+        total += int(fmatch.group(1))
+
+    chars = []
+    for _, encoded in sorted(items, key=lambda pair: int(pair[0])):
+        try:
+            raw = base64.b64decode(encoded + '=' * ((-len(encoded)) % 4)).decode('latin-1')
+        except Exception:
+            continue
+        digits = re.sub(r'\D', '', raw)
+        if not digits:
+            continue
+        value = (int(digits) - total) & 0xffff
+        chars.append(chr(value))
+    media = ''.join(chars)
+    return media if _is_url(media) else ''
+
+
+def _find_media_in_html(html, base_url):
+    """Cerca un URL media (m3u8/mpd/ts/mp4) dentro una pagina."""
+    for match in _JSON_SOURCE_RE.finditer(html):
+        value = match.group(1).replace('\\/', '/')
+        if _looks_media(value):
+            return urljoin(base_url, value)
+
+    for match in _JS_SOURCE_RE.finditer(html):
+        value = match.group(1).replace('\\/', '/')
+        if _looks_media(value):
+            return urljoin(base_url, value)
+
+    match = _MEDIA_URL_RE.search(html)
+    if match:
+        return match.group(0).replace('\\/', '/')
+    return ''
+
+
+def _is_png_playlist(media_url, referer):
+    """True se l'HLS e' "mimetizzato" in immagini (segmenti .png/.image).
+
+    In quel caso servirebbe un decoder locale dei segmenti: per ora lo
+    segnaliamo come non supportato invece di far fallire Kodi.
+    """
+    if 'embedme.cfd' in media_url:
+        return True
+    if not media_url.lower().split('?')[0].endswith('.m3u8'):
+        return False
+    text = _fetch_text(media_url, referer, timeout=12)
+    for line in (text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        low = line.lower()
+        if low.endswith('.png') or '.png?' in low or '.image?' in low or 'tiktokcdn' in low:
+            return True
+    return False
+
+
+def _resolve_embed(url, depth=0, seen=None, referer=None):
+    """Risolve un embed in (media_url, referer, origin) oppure None.
+
+    Ritorna ('PNG', referer, origin) quando la sorgente e' un HLS fatto di
+    immagini (decodifica locale non ancora supportata).
+    """
+    if not url:
+        return None
+    url = url.strip()
+    if url.startswith('//'):
+        url = 'https:' + url
+    if not url.startswith('http'):
+        return None
+    if seen is None:
+        seen = set()
+    if url in seen or depth > 3:
+        return None
+    seen.add(url)
+
+    origin = _origin(url)
+    page_referer = referer or (origin + '/')
+
+    # 1) L'URL contiene gia' il flusso come parametro (es. ?url=<m3u8>).
+    query = parse_qs(urlparse(url).query)
+    for key in ('url', 'liveUrl', 'src', 'stream'):
+        candidate = (query.get(key) or [''])[0]
+        if candidate and _looks_media(candidate):
+            page = _fetch_text(url, page_referer)
+            player = re.search(r'https?://(player\.[^/"\'\s]+)/', page or '')
+            if player:
+                page_referer = player.group(0)
+            return candidate, page_referer, _origin(candidate)
+
+    html = _fetch_text(url, page_referer)
+    if not html:
+        return None
+
+    # 2) playbackURL costruito in JavaScript (streamxhd1).
+    media = _decode_playback_url(html)
+    if media:
+        return media, page_referer, origin
+
+    # 3) Flusso gia' presente nella pagina (player-options, source:, ecc.).
+    media = _find_media_in_html(html, url)
+    if media:
+        if _is_png_playlist(media, page_referer):
+            return 'PNG', page_referer, origin
+        return media, page_referer, origin
+
+    # 4) Segui gli iframe (fino a 3 livelli), mantenendo la pagina padre
+    #    come referer: molti player lo richiedono.
+    for src in _IFRAME_RE.findall(html):
+        src = urljoin(url, src)
+        resolved = _resolve_embed(src, depth + 1, seen, referer=origin + '/')
+        if resolved:
+            return resolved
+    return None
+
+
+# ============================================================
+# Menu
+# ============================================================
+
+@support.menu
+def mainlist(item):
+    top = [('Canali', ['', 'canali']),
+           ('Eventi Live', ['', 'eventi']),
+           ('In programma', ['', 'eventi_programmati'])]
+    return locals()
+
+
+def canali(item):
+    logger.debug()
+    data = _channel_list()
+    if data is None:
+        try:
+            from platformcode import platformtools
+            platformtools.dialog_notification(
+                'StreamCorner', 'Servizio momentaneamente non disponibile')
+        except Exception:
+            pass
+        return []
+
+    itemlist = []
+    seen = set()
+    for entry in _entries(data):
+        if _is_vip(entry):
+            continue
+
+        stream_id = _first(entry, _ID_KEYS, stringify=True)
+        title = _first(entry, _NAME_KEYS)
+        urls = _streams(entry)
+
+        if not stream_id and not urls:
+            continue
+        if not title:
+            home = _first(entry, ('home_team', 'homeTeam'))
+            away = _first(entry, ('away_team', 'awayTeam'))
+            if home or away:
+                title = ('%s - %s' % (home, away)).strip(' -')
+        if not title:
+            title = 'Canale %s' % stream_id if stream_id else 'Canale'
+
+        key = (title.lower(), stream_id)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        new_item = item.clone(
+            title=title,
+            thumbnail=_first(entry, _LOGO_KEYS),
+            plot=_first(entry, _PLOT_KEYS),
+            action='sources' if stream_id else 'findvideos',
+            url=stream_id or _play_url(urls[0]),
+        )
+        if urls:
+            new_item.videourl = _play_url(urls[0])
+        itemlist.append(new_item)
+
+    itemlist.sort(key=lambda it: it.title.lower())
+    return itemlist
+
+
+def sources(item):
+    logger.debug()
+    data = _provider('channels', item.url)
+    streams = _streams(data) if data is not None else []
+
+    if not streams and getattr(item, 'videourl', ''):
+        return findvideos(item)
+
+    if not streams:
+        # Nessuna sorgente in chiaro: avvisiamo invece di mostrare un menu vuoto.
+        drm_streams = _streams(data, include_drm=True) if data is not None else []
+        if drm_streams:
+            try:
+                from platformcode import platformtools
+                platformtools.dialog_notification(
+                    'StreamCorner', 'Sorgente disponibile solo in DRM')
+            except Exception:
+                pass
+        return []
+
+    if len(streams) == 1:
+        item.videourl = _play_url(streams[0])
+        return findvideos(item)
+
+    itemlist = []
+    for number, stream in enumerate(streams):
+        title = stream['name'] or 'Server %d' % (number + 1)
+        itemlist.append(item.clone(
+            title=title,
+            action='findvideos',
+            url=_play_url(stream),
+            videourl=_play_url(stream),
+        ))
+    return itemlist
+
+
+# ============================================================
+# Eventi live
+# ============================================================
+
+def _event_items(item, events, wanted, by_start=False):
+    itemlist = []
+    for event in events:
+        status = event.get('status') or _event_status(event)
+        if status not in wanted:
+            continue
+
+        details = []
+        if status == 'soon':
+            details.append('In programma')
+        elif status == 'live':
+            details.append('In diretta')
+        if event.get('league'):
+            details.append(event['league'])
+        if event.get('category'):
+            details.append(event['category'].title())
+        if event.get('time_et'):
+            details.append(event['time_et'])
+        details.append('%d sorgenti' % len(event['sources']))
+
+        sources = event.get('sources') or []
+        first = sources[0] if sources else {}
+        url = ('%s|%s' % (first.get('provider') or 'extra',
+                          first.get('stream_id'))) if first.get('stream_id') else ''
+
+        new_item = item.clone(
+            title=event['name'] or 'Evento',
+            thumbnail=event.get('poster') or '',
+            plot=u' \u00b7 '.join(details),
+            action='event_sources',
+            url=url,
+        )
+        new_item.live_event = event
+        itemlist.append(new_item)
+
+    if by_start:
+        itemlist.sort(key=lambda it: (
+            getattr(it, 'live_event', {}).get('start_time') or 0,
+            it.title.lower()))
+    else:
+        itemlist.sort(key=lambda it: (
+            (getattr(it, 'live_event', {}).get('league') or '').lower(),
+            it.title.lower()))
+    return itemlist
+
+
+def eventi(item):
+    """Solo gli eventi sportivi in corso in questo momento."""
+    logger.debug()
+    events = _home_events()
+    if events is None:
+        _notify('Servizio momentaneamente non disponibile')
+        return []
+
+    itemlist = _event_items(item, events, ('live',))
+    if not itemlist:
+        _notify('Nessun evento in diretta adesso')
+    return itemlist
+
+
+def eventi_programmati(item):
+    """Eventi non ancora iniziati, ordinati per orario di inizio."""
+    logger.debug()
+    events = _home_events()
+    if events is None:
+        _notify('Servizio momentaneamente non disponibile')
+        return []
+
+    itemlist = _event_items(item, events, ('soon',), by_start=True)
+    if not itemlist:
+        _notify('Nessun evento in programma')
+    return itemlist
+
+
+def _detail_streams(detail):
+    """Sorgenti riproducibili di un dettaglio evento, per qualsiasi provider.
+
+    I provider Home espongono 'streams'; NBA usa 'live' (e 'vods', che qui
+    non ci interessano perche' sono partite passate).
+    """
+    if not isinstance(detail, dict):
+        return []
+    streams = detail.get('streams')
+    if not isinstance(streams, list) or not streams:
+        streams = detail.get('live')
+    if not isinstance(streams, list):
+        return []
+    return [stream for stream in streams if isinstance(stream, dict)]
+
+
+def event_sources(item):
+    logger.debug()
+    event = getattr(item, 'live_event', None)
+    if not event:
+        # Item ricreato da preferiti o da un link diretto: una sola sorgente.
+        stream_id = item.url or ''
+        provider = getattr(item, 'live_provider', '') or ''
+        if '|' in stream_id:
+            provider, stream_id = stream_id.split('|', 1)
+        provider = provider or 'extra'
+        detail = _event_detail(stream_id, provider) if stream_id else None
+        if not detail and provider != 'extra':
+            detail = _event_detail(stream_id, 'extra')
+            provider = 'extra'
+        if not detail:
+            _notify('Evento non disponibile')
+            return []
+        event = {
+            'name': detail.get('event_name') or item.title,
+            'poster': detail.get('poster') or '',
+            'sources': [
+                {'provider': provider, 'stream_id': stream_id, 'name': ''}],
+        }
+
+    itemlist = []
+    seen = set()
+    for source in event.get('sources') or []:
+        stream_id = source.get('stream_id')
+        if not stream_id:
+            continue
+        provider = source.get('provider') or 'extra'
+        detail = _event_detail(stream_id, provider)
+        if not isinstance(detail, dict):
+            # Un provider puo' essere momentaneamente giu': non deve bloccare
+            # le sorgenti degli altri provider.
+            _FAIL_CACHE['ts'] = 0
+            continue
+        for stream in _detail_streams(detail):
+            if _is_vip(stream):
+                continue
+            embed = (stream.get('embed_url') or '').strip()
+            if not embed or embed in seen:
+                continue
+            seen.add(embed)
+
+            name = (stream.get('source_name') or '').strip() or 'Server'
+            origin = _origin(embed).replace('https://', '').replace('http://', '')
+            if origin:
+                name = u'%s \u00b7 %s' % (name, origin)
+
+            new_item = item.clone(
+                title=name,
+                thumbnail=event.get('poster') or '',
+                plot=event.get('name') or '',
+                action='event_play',
+                url=embed,
+                videourl=embed,
+            )
+            new_item.live_event = event
+            itemlist.append(new_item)
+
+    if not itemlist:
+        _notify('Nessuna sorgente disponibile')
+        return []
+    if len(itemlist) == 1:
+        return event_play(itemlist[0])
+    return itemlist
+
+
+def event_play(item):
+    logger.debug()
+    embed = getattr(item, 'videourl', '') or item.url
+    if not embed:
+        return []
+
+    resolved = _resolve_embed(embed)
+    if not resolved:
+        _notify('Sorgente non supportata')
+        return []
+
+    media, referer, origin = resolved
+    if media == 'PNG':
+        # Segmenti immagine (PNG/WebP): servirebbe un proxy locale che li
+        # decodifica in TS. Meglio un avviso chiaro che un errore di Kodi.
+        _notify('Sorgente non supportata (video protetto)')
+        return []
+
+    clean = media.split('?')[0].lower()
+    if clean.endswith('.mpd'):
+        # Gli eventi non espongono chiavi ClearKey: un manifest DASH qui e'
+        # quasi sempre Widevine/PlayReady, quindi non riproducibile.
+        _notify('Sorgente disponibile solo in DRM')
+        return []
+
+    if not _media_ok(media, referer):
+        _notify('Sorgente non raggiungibile')
+        return []
+
+    headers = {
+        'User-Agent': UA,
+        'Referer': referer or origin + '/',
+        'Origin': origin,
+    }
+    play_item = item.clone(
+        url=media,
+        action='play',
+        server='directo',
+        extra_headers=headers,
+        referer=referer or origin + '/',
+        origin=origin,
+        resolved=True,
+    )
+    if clean.endswith('.m3u8'):
+        play_item.manifest = 'hls'
+
+    return support.server(play_item, itemlist=[play_item],
+                          Download=False, Videolibrary=False)
+
+
+# ============================================================
+# Play
+# ============================================================
+
+def findvideos(item):
+    logger.debug()
+    url = getattr(item, 'videourl', '') or item.url
+    if not url:
+        return []
+
+    keys = ''
+    token = _embed_token(url)
+    if token:
+        config = _decode_token(token)
+        if config is None:
+            try:
+                from platformcode import platformtools
+                platformtools.dialog_notification(
+                    'StreamCorner', 'Sorgente non decodificabile')
+            except Exception:
+                pass
+            return []
+        url = (config.get('stream_url') or '').strip()
+        keys = (config.get('keys') or '').strip()
+    if not url:
+        return []
+
+    referer = getattr(item, 'referer', '') or (host + '/')
+    origin = getattr(item, 'origin', '') or host
+    headers = {
+        'User-Agent': UA,
+        'Referer': referer,
+        'Origin': origin,
+    }
+
+    clean = url.split('?')[0].lower()
+    play_item = None
+    if clean.endswith('.m3u8'):
+        play_item = item.clone(
+            url=url,
+            action='play',
+            server='directo',
+            manifest='hls',
+            extra_headers=headers,
+            referer=referer,
+            origin=origin,
+            resolved=True,
+        )
+    elif clean.endswith('.mpd'):
+        # DASH ClearKey: la chiave kid:key arriva gia' pronta dal token.
+        if keys and _ALLOW_CLEARKEY:
+            play_item = item.clone(
+                url=url,
+                action='play',
+                server='directo',
+                manifest='mpd',
+                drm=_CLEARKEY_DRM,
+                license=keys,
+                extra_headers=headers,
+                referer=referer,
+                origin=origin,
+                resolved=True,
+            )
+        else:
+            # Manifest DASH protetto senza chiavi (Widevine/PlayReady):
+            # non e' riproducibile e non ha senso passarlo ai resolver.
+            try:
+                from platformcode import platformtools
+                platformtools.dialog_notification(
+                    'StreamCorner', 'Sorgente disponibile solo in DRM')
+            except Exception:
+                pass
+            return []
+    elif clean.endswith('.mp4') or clean.endswith('.ts'):
+        play_item = item.clone(
+            url=url,
+            action='play',
+            server='directo',
+            extra_headers=headers,
+            referer=referer,
+            origin=origin,
+            resolved=True,
+        )
+
+    if play_item is None:
+        # Formato non gestito (o DRM non abilitato): lo proviamo comunque con
+        # i resolver dell'addon, senza bloccare l'utente.
+        play_item = item.clone(
+            url=url,
+            action='play',
+            server='',
+            extra_headers=headers,
+            referer=referer,
+            origin=origin,
+        )
+
+    return support.server(play_item, itemlist=[play_item],
+                          Download=False, Videolibrary=False)
