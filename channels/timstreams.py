@@ -3,6 +3,7 @@
 # Canale per TimStreams
 # ------------------------------------------------------------
 
+import base64
 import binascii
 import calendar
 import os
@@ -805,6 +806,232 @@ def _extract_media_playlist(url, referer):
     return url, text
 
 
+# ============================================================
+# Nuovo player: meta "tk" + ticket /p/<token>
+# ============================================================
+
+# Il bundle del player costruisce l'host del ticket concatenando tre pezzi:
+# 'https://ti' + 'ms-001.ser' + 'vehttp.com'. Il valore è stabile, ma se il
+# sito lo cambia proviamo a ricavarlo dal bundle (vedi _ticket_host_from_bundle).
+_TICKET_DEFAULT_HOST = 'https://tims-001.servehttp.com'
+_TICKET_HOST_CACHE = {}
+_TICKET_HOST_LOCK = threading.Lock()
+
+_BUNDLE_ALPHABET = (
+    'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/='
+)
+_BUNDLE_STANDARD = (
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+)
+_BUNDLE_TABLE = dict(zip(_BUNDLE_ALPHABET, _BUNDLE_STANDARD))
+
+
+def _meta_content(html, name):
+    """Contenuto di un <meta name="...">, in qualunque ordine di attributi."""
+    pattern = (
+        r'<meta[^>]+name\s*=\s*["\']%s["\'][^>]*'
+        r'content\s*=\s*["\']([^"\']+)' % re.escape(name)
+    )
+    match = re.search(pattern, html or '', re.I)
+    if match:
+        return match.group(1).strip()
+    pattern = (
+        r'<meta[^>]+content\s*=\s*["\']([^"\']+)["\'][^>]*'
+        r'name\s*=\s*["\']%s["\']' % re.escape(name)
+    )
+    match = re.search(pattern, html or '', re.I)
+    return match.group(1).strip() if match else ''
+
+
+def _bundle_url(html, page_url):
+    """URL del bundle JS del player (può essere caricato da uno script inline)."""
+    match = re.search(
+        r'<script[^>]+src\s*=\s*["\']([^"\']*bundle\.js[^"\']*)',
+        html or '', re.I
+    )
+    if not match:
+        match = re.search(
+            r'\.src\s*=\s*["\']([^"\']*bundle\.js[^"\']*)',
+            html or '', re.I
+        )
+    return urljoin(page_url, match.group(1)) if match else ''
+
+
+def _bundle_decode(text):
+    """Decodifica una stringa dell'array offuscato del bundle."""
+    translated = ''.join(_BUNDLE_TABLE.get(char, char) for char in text)
+    translated += '=' * ((4 - len(translated) % 4) % 4)
+    try:
+        return base64.b64decode(translated).decode('utf-8', 'replace')
+    except Exception:
+        return ''
+
+
+def _bundle_number(expression):
+    """Valuta in modo sicuro una semplice espressione aritmetica."""
+    try:
+        import ast
+        tree = ast.parse(expression, mode='eval')
+    except Exception:
+        return None
+
+    def value(node):
+        if isinstance(node, ast.Expression):
+            return value(node.body)
+        if hasattr(ast, 'Constant') and isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)):
+                return node.value
+            raise ValueError
+        if hasattr(ast, 'Num') and isinstance(node, ast.Num):
+            return node.n
+        if isinstance(node, ast.UnaryOp):
+            operand = value(node.operand)
+            if isinstance(node.op, ast.USub):
+                return -operand
+            if isinstance(node.op, ast.UAdd):
+                return operand
+            raise ValueError
+        if isinstance(node, ast.BinOp):
+            left = value(node.left)
+            right = value(node.right)
+            if isinstance(node.op, ast.Add):
+                return left + right
+            if isinstance(node.op, ast.Sub):
+                return left - right
+            if isinstance(node.op, ast.Mult):
+                return left * right
+            if isinstance(node.op, ast.Div):
+                return float(left) / float(right)
+            raise ValueError
+        raise ValueError
+
+    try:
+        return value(tree)
+    except Exception:
+        return None
+
+
+def _bundle_strings(js):
+    """Array di stringhe usato dal decoder del bundle."""
+    start = js.find('function K(){var VW=[')
+    if start < 0:
+        return []
+    start = js.find('[', start)
+    depth = 0
+    for position in _range(start, len(js)):
+        char = js[position]
+        if char == '[':
+            depth += 1
+        elif char == ']':
+            depth -= 1
+            if depth == 0:
+                return re.findall(
+                    r"'((?:[^'\\]|\\.)*)'", js[start:position + 1]
+                )
+    return []
+
+
+def _bundle_host(js):
+    """Estrae l'host del ticket dal bundle offuscato del player."""
+    strings = _bundle_strings(js)
+    if not strings:
+        return ''
+
+    offset_match = re.search(
+        r'function W\(b,I\)\{b\s*=\s*b-\(([^)]*)\);', js
+    )
+    offset = _bundle_number(offset_match.group(1)) if offset_match else 402
+    if offset is None:
+        offset = 402
+    offset = int(offset)
+
+    target_match = re.search(r'\}\(K,([^)]*)\),function\(b\)', js)
+    target = _bundle_number(target_match.group(1)) if target_match else None
+    check_match = re.search(r'try\{var P=([^;]+);if\(P===I\)', js)
+    check = check_match.group(1) if check_match else ''
+
+    # L'array viene ruotato finché il checksum non coincide col valore atteso.
+    if target is None or not check:
+        return ''
+    size = len(strings)
+    solved = False
+    for _ in _range(size + 1):
+        def parse_int(match):
+            text = _bundle_decode(
+                strings[(int(match.group(1), 0) - offset) % size]
+            )
+            leading = re.match(r'\s*[+-]?\d+', text)
+            return leading.group(0).strip() if leading else '0'
+
+        expanded = re.sub(
+            r'parseInt\(\s*[A-Za-z_$][\w$]*\(\s*'
+            r'(0x[0-9a-fA-F]+|\d+)\s*\)\s*\)',
+            parse_int, check
+        )
+        value = _bundle_number(expanded)
+        if value is not None and abs(value - target) < 0.5:
+            solved = True
+            break
+        strings.append(strings.pop(0))
+    if not solved:
+        return ''
+
+    # 'https://...' + Kd(0x...) + Kd(0x...)  ->  host completo.
+    pattern = (
+        r"(['\"])(https?://[^'\"]*)\1"
+        r"((?:\s*\+\s*[A-Za-z_$][\w$]*\(\s*"
+        r"(?:0x[0-9a-fA-F]+|\d+)\s*\))+)"
+    )
+    for match in re.finditer(pattern, js):
+        host = match.group(2)
+        for index in re.findall(
+                r'\(\s*(0x[0-9a-fA-F]+|\d+)\s*\)', match.group(3)):
+            host += _bundle_decode(
+                strings[(int(index, 0) - offset) % size]
+            )
+        if re.match(r'^https?://[a-z0-9.-]+\.[a-z]{2,}$', host):
+            return host
+    return ''
+
+
+def _ticket_host_from_bundle(html, stream_page):
+    """Host del ticket letto dal bundle, con cache per versione."""
+    bundle = _bundle_url(html, stream_page)
+    if not bundle:
+        return ''
+    with _TICKET_HOST_LOCK:
+        if bundle in _TICKET_HOST_CACHE:
+            return _TICKET_HOST_CACHE[bundle]
+    try:
+        response = _http_get(bundle, headers={'Referer': stream_page},
+                             timeout=(5, 20), retries=0)
+        response.raise_for_status()
+        found = _bundle_host(response.text)
+    except Exception as exc:
+        logger.info('timstreams: host ticket non ricavabile (%s)' % exc)
+        found = ''
+    if found:
+        # Non memorizziamo i fallimenti: possono dipendere da un timeout
+        # temporaneo e vanno ritentati alla prossima risoluzione.
+        with _TICKET_HOST_LOCK:
+            _TICKET_HOST_CACHE[bundle] = found
+    return found
+
+
+def _ticket_from_token(token, base, stream_page):
+    """Chiede il ticket a /p/<token> e ne decodifica la playlist firmata."""
+    ticket = base.rstrip('/') + '/p/' + quote(token)
+    response = _http_get(ticket, headers={'Referer': stream_page},
+                         timeout=_TICKET_TIMEOUT, retries=0)
+    if response.status_code in (403, 404, 410):
+        return None
+    response.raise_for_status()
+    master_url = _unpack_ticket(response.content, ticket)
+    if not master_url.startswith('http'):
+        return None
+    return ticket, master_url
+
+
 def _resolve_stream(stream_url):
     """
     Apre la pagina del player, recupera il ticket e lo decodifica.
@@ -816,12 +1043,42 @@ def _resolve_stream(stream_url):
     html = response.text
     stream_page = response.url
 
+    # Nuovo player: il token sta nel meta "tk" e il ticket si chiede a parte.
+    token = _meta_content(html, 'tk')
+    if token:
+        bases = [_TICKET_DEFAULT_HOST]
+        result = None
+        for base in bases:
+            try:
+                result = _ticket_from_token(token, base, stream_page)
+            except Exception as exc:
+                logger.info('timstreams: ticket %s non riuscito (%s)'
+                            % (base, exc))
+                result = None
+            if result:
+                break
+        if result is None:
+            # L'host noto non risponde: lo ricaviamo dal bundle del player.
+            base = _ticket_host_from_bundle(html, stream_page)
+            if base and base not in bases:
+                try:
+                    result = _ticket_from_token(token, base, stream_page)
+                except Exception as exc:
+                    logger.info('timstreams: ticket %s non riuscito (%s)'
+                                % (base, exc))
+                    result = None
+        if result is not None:
+            ticket, master_url = result
+            media_url, _ = _extract_media_playlist(master_url, stream_page)
+            return media_url, stream_page, ticket
+
+    # Vecchio player: script offuscato che contiene direttamente ticketUrl.
     player_js = _decode_player_js(html)
     ticket_match = re.search(
         r'"ticketUrl"\s*:\s*"([^"]+)"', player_js or html
     )
     if not ticket_match:
-        raise ValueError('ticketUrl non trovato')
+        raise ValueError('token del player non trovato')
 
     ticket = urljoin(stream_page, ticket_match.group(1).replace('\\/', '/'))
     ticket_response = _http_get(ticket, headers={'Referer': stream_page},
@@ -1141,7 +1398,7 @@ _TICKET_LOCK = threading.Lock()
 _TICKET = {'url': '', 'referer': ''}
 
 _LIVE_TIMEOUT = (4, 8)     # (connect, read): niente attese di 25 secondi
-_TICKET_TIMEOUT = (5, 12)  # il ticket a volte impiega 2-4 s
+_TICKET_TIMEOUT = (10, 15)  # il ticket a volte impiega 2-4 s
 _LIVE_INTERVAL = 0.5       # passo del thread di aggiornamento
 _LIVE_REFRESH_EVERY = 2.0  # ogni quanto chiedere una finestra nuova
 _LIVE_IDLE = 30.0          # senza richieste del player l'updater si ferma
