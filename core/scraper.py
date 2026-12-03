@@ -1,10 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-#from builtins import str
 from core.item import InfoLabels
 from platformcode import config, logger
 from platformcode import platformtools
@@ -142,7 +139,7 @@ def cuadro_completar(item):
 
         if not dict_default[c[0]] or dict_default[c[0]] == 'None' or dict_default[c[0]] == 0:
             dict_default[c[0]] = ''
-        elif isinstance(dict_default[c[0]], (int, float)) or (not PY3 and isinstance(dict_default[c[0]], (int, float, long))):
+        elif isinstance(dict_default[c[0]], (int, float)):
             # If it is numerical we convert it into str
             dict_default[c[0]] = str(dict_default[c[0]])
 

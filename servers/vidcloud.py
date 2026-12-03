@@ -2,10 +2,7 @@
 # Icarus pv7
 # Fix dentaku65
 
-try:
-    import urlparse
-except:
-    import urllib.parse as urlparse
+import urllib.parse as urlparse
 
 from core import httptools
 from core import scrapertools

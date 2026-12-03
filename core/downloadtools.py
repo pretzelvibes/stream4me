@@ -3,17 +3,8 @@
 # Download Tools - Original based from code of VideoMonkey XBMC Plugin
 # ---------------------------------------------------------------------------------
 
-from __future__ import division
-from __future__ import print_function
-from __future__ import absolute_import
-from future import standard_library
-standard_library.install_aliases()
-#from builtins import str
-from past.utils import old_div
 import sys
-PY3 = False
-VFS = True
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int; VFS = False
+VFS = False
 
 import urllib.request, urllib.parse, urllib.error
 
@@ -94,25 +85,21 @@ def limpia_nombre_excepto_1(s):
         return ''
     # Entrance title
     # Convert to unicode
-    try:
-        s = unicode(s, "utf-8")
-    except UnicodeError:
-        # logger.info("no es utf-8")
+    if isinstance(s, bytes):
         try:
-            s = unicode(s, "iso-8859-1")
+            s = s.decode("utf-8")
         except UnicodeError:
-            # logger.info("no es iso-8859-1")
-            pass
+            # logger.info("no es utf-8")
+            try:
+                s = s.decode("iso-8859-1")
+            except UnicodeError:
+                # logger.info("no es iso-8859-1")
+                pass
     # Remove accents
     s = limpia_nombre_sin_acentos(s)
     # Remove prohibited characters
     validchars = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz1234567890!#$%&'()-@[]^_`{}~."
-    stripped = ''.join(c for c in s if c in validchars)
-    # Convert to iso
-    s = stripped.encode("iso-8859-1")
-    if PY3:
-        s = s.decode('utf-8')
-    return s
+    return ''.join(c for c in s if c in validchars)
 
 
 def limpia_nombre_excepto_2(s):
@@ -171,10 +158,7 @@ def downloadbest(video_urls, title, continuar=False):
     for elemento in invertida:
         # videotitle = elemento[0]
         url = elemento[1]
-        if not PY3:
-            logger.info("Downloading option " + title + " " + url.encode('ascii', 'ignore'))
-        else:
-            logger.info("Downloading option " + title + " " + url.encode('ascii', 'ignore').decode('utf-8'))
+        logger.info("Downloading option " + title + " " + url.encode('ascii', 'ignore').decode('utf-8'))
 
         # Calculate the file where you should record
         try:
@@ -354,16 +338,16 @@ def downloadfile(url, nombrefichero, headers=None, silent=False, continuar=False
                         bloqueleido = connexion.read(blocksize)
                         after = time.time()
                         if (after - before) > 0:
-                            velocidad = old_div(len(bloqueleido), (after - before))
+                            velocidad = len(bloqueleido) / (after - before)
                             falta = totalfichero - grabado
                             if velocidad > 0:
-                                tiempofalta = old_div(falta, velocidad)
+                                tiempofalta = falta / velocidad
                             else:
                                 tiempofalta = 0
                             # logger.info(sec_to_hms(tiempofalta))
                             if not silent:
                                 progreso.update(percent, "%.2fMB/%.2fMB (%d%%) %.2f Kb/s %s" %
-                                                (descargadosmb, totalmb, percent, old_div(velocidad, 1024),
+                                                (descargadosmb, totalmb, percent, (velocidad / 1024),
                                                  sec_to_hms(tiempofalta)))
                         break
                     except:
@@ -575,7 +559,7 @@ def downloadfileGzipped(url, pathfichero):
 
     try:
         import io
-        compressedstream = io.StringIO(bloqueleido)
+        compressedstream = io.BytesIO(bloqueleido)
         import gzip
         gzipper = gzip.GzipFile(fileobj=compressedstream)
         bloquedata = gzipper.read()
@@ -607,20 +591,20 @@ def downloadfileGzipped(url, pathfichero):
 
                     import gzip
                     import io
-                    compressedstream = io.StringIO(bloqueleido)
+                    compressedstream = io.BytesIO(bloqueleido)
                     gzipper = gzip.GzipFile(fileobj=compressedstream)
                     bloquedata = gzipper.read()
                     gzipper.close()
                     after = time.time()
                     if (after - before) > 0:
-                        velocidad = old_div(len(bloqueleido), (after - before))
+                        velocidad = len(bloqueleido) / (after - before)
                         falta = totalfichero - grabado
                         if velocidad > 0:
-                            tiempofalta = old_div(falta, velocidad)
+                            tiempofalta = falta / velocidad
                         else:
                             tiempofalta = 0
                         logger.info(sec_to_hms(tiempofalta))
-                        progreso.update(percent, "%.2fMB/%.2fMB (%d%%) %.2f Kb/s %s left " % (descargadosmb, totalmb, percent, old_div(velocidad, 1024), sec_to_hms(tiempofalta)))
+                        progreso.update(percent, "%.2fMB/%.2fMB (%d%%) %.2f Kb/s %s left " % (descargadosmb, totalmb, percent, (velocidad / 1024), sec_to_hms(tiempofalta)))
                     break
                 except:
                     reintentos += 1

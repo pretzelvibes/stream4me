@@ -8,19 +8,13 @@ import hashlib
 import datetime
 import threading
 
-try:
-    import urllib.parse as urllib
-except ImportError:
-    import urllib
+import urllib.parse as urllib
 
 from core import httptools, scrapertools, support, tmdb, filetools
 from core.item import Item
 from platformcode import config, platformtools, logger
 
-try:
-    from concurrent import futures
-except ImportError:
-    from concurrent_py2 import futures
+from concurrent import futures
 
 from specials.globalsearch import set_workers
 

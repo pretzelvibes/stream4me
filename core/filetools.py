@@ -4,14 +4,9 @@
 # File management with xbmcvfs / samba / local discrimination
 # ------------------------------------------------------------
 
-from __future__ import division
-# from builtins import str
 import io
 
-from past.utils import old_div
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import os
 import traceback
@@ -23,9 +18,6 @@ xbmc_vfs = True                                                 # False to disab
 if xbmc_vfs:
     try:
         import xbmcvfs
-        if not PY3:
-            reload(sys)                                         # Workoround. Review on migration to Python 3
-            sys.setdefaultencoding('utf-8')                     # xbmcvfs demeans the value of defaultencoding. It is reestablished
         xbmc_vfs = True
     except:
         xbmc_vfs = False
@@ -36,7 +28,6 @@ if not xbmc_vfs:
         from lib.sambatools import libsmb as samba
     except:
         samba = None
-        # Python 2.4 Not compatible with samba module, you have to check
 # Windows is "mbcs" linux, osx, android is "utf8"
 if os.name == "nt":
     fs_encoding = ""
@@ -86,21 +77,10 @@ def encode(path, _samba=False):
     @rtype: str
     @return path encoded in system character set or utf-8 if samba
     """
-    if not isinstance(path, unicode):
-        path = unicode(path, "utf-8", "ignore")
-
-    if not PY3:
-        if scrapertools.find_single_match(path, r'(^\w+:\/\/)') or _samba:
-            path = path.encode("utf-8", "ignore")
-        else:
-            if fs_encoding:
-                path = path.encode(fs_encoding, "ignore")
-
-    # if PY3 and isinstance(path, bytes):
-    #     if fs_encoding:
-    #         path = path.decode(fs_encoding)
-    #     else:
-    #         path = path.decode()
+    if isinstance(path, bytes):
+        path = path.decode("utf-8", "ignore")
+    elif not isinstance(path, str):
+        path = str(path)
 
     return path
 
@@ -109,20 +89,15 @@ def decode(path):
     """
     Converts a text string to the utf-8 character set
     removing characters that are not allowed in utf-8
-    @type: str, unicode, list of str o unicode
-    @param path:can be a path or a list () with multiple paths
+    @type: str, bytes, list of str or bytes
+    @param path: can be a path or a list () with multiple paths
     @rtype: str
-    @return: ruta encoded in UTF-8
+    @return: path encoded in UTF-8
     """
     if isinstance(path, list):
-        for x in range(len(path)):
-            if not isinstance(path[x], unicode):
-                path[x] = path[x].decode(fs_encoding, "ignore")
-            path[x] = path[x].encode("utf-8", "ignore")
-    else:
-        if not isinstance(path, unicode):
-            path = path.decode(fs_encoding, "ignore")
-        path = path.encode("utf-8", "ignore")
+        return [decode(p) for p in path]
+    if isinstance(path, bytes):
+        return path.decode(fs_encoding or "utf-8", "ignore")
     return path
 
 
@@ -186,10 +161,7 @@ def read(path, linea_inicio=0, total_lineas=None, whence=0, silent=False, vfs=Tr
         return False
 
     else:
-        if not PY3:
-            return unicode("".join(data))
-        else:
-            return unicode(b"".join(data))
+        return b"".join(data).decode("utf-8", "ignore")
 
 
 def write(path, data, mode="w", silent=False, vfs=True):
@@ -402,7 +374,7 @@ def copy(path, dest, silent=False, vfs=True):
             copiado = 0
             while True:
                 if not silent:
-                    dialogo.update(old_div(copiado * 100, size), basename(path))
+                    dialogo.update((copiado * 100) // size, basename(path))
                 buf = fo.read(1024 * 1024)
                 if not buf:
                     break
@@ -523,20 +495,20 @@ def getsize(path, silent=False, vfs=True):
     path = encode(path)
     try:
         if xbmc_vfs and vfs:
-            if not exists(path): return long(0)
+            if not exists(path): return 0
             f = xbmcvfs.File(path)
             s = f.size()
             f.close()
             return s
         elif path.lower().startswith("smb://"):
-            return long(samba.get_attributes(path).file_size)
+            return int(samba.get_attributes(path).file_size)
         else:
             return os.path.getsize(path)
     except:
         logger.error("ERROR when getting the size: %s" % path)
         if not silent:
             logger.error(traceback.format_exc())
-        return long(0)
+        return 0
 
 
 def remove(path, silent=False, vfs=True):
@@ -707,13 +679,8 @@ def walk_vfs(top, topdown=True, onerror=None):
         yield top, dirs, nondirs
 
     for name in dirs:
-        if isinstance(name, unicode):
-            name = name.encode("utf8")
-            if PY3: name = name.decode("utf8")
-        elif PY3 and isinstance(name, bytes):
+        if isinstance(name, bytes):
             name = name.decode("utf8")
-        elif not PY3:
-            name = unicode(name, "utf8")
         new_path = "/".join(top.split("/") + [name])
         for x in walk_vfs(new_path, topdown, onerror):
             yield x

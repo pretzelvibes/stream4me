@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 
-#from builtins import str
 import sys
 from core import support
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import xbmc, os, traceback
 from time import time
@@ -14,12 +11,7 @@ from core import filetools, scrapertools, videolibrarytools
 from core.support import typo, thumb
 from core.item import Item
 from platformcode import config, logger, platformtools
-if PY3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
-
-
+from concurrent import futures
 def mainlist(item):
     logger.debug()
 
@@ -448,7 +440,6 @@ def findvideos(item):
 
                 if confirm:
                     # delete the channel from all movie and tvshow
-                    from past.utils import old_div
                     num_enlaces = 0
                     dialog = platformtools.dialog_progress(config.get_localized_string(30131), config.get_localized_string(60005) % nom_canal)
                     if not all_videolibrary:
@@ -463,7 +454,7 @@ def findvideos(item):
                                              library_urls=it.library_urls,
                                              infoLabels={'title': it.contentTitle})
                             num_enlaces += delete(dead_item)
-                        dialog.update(old_div(100*n, len(all_videolibrary)))
+                        dialog.update((100 * n) // len(all_videolibrary))
 
                     dialog.close()
                     msg_txt = config.get_localized_string(70087) % (num_enlaces, nom_canal)
@@ -485,8 +476,7 @@ def findvideos(item):
 
             item_json = Item().fromjson(filetools.read(json_path))
             # support.dbg()
-            try: from urllib.parse import urlsplit
-            except ImportError: from urlparse import urlsplit
+            from urllib.parse import urlsplit
             try:
                 if urlsplit(item_json.url).netloc.split('.')[0] in channel.host:
                     spurl = urlsplit(item_json.url)

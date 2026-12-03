@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True
 
-from six.moves import urllib
+import urllib.parse as urllib
 
 import ast
 import xbmc

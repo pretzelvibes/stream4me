@@ -8,10 +8,7 @@ import requests, sys, inspect
 from core import support, tmdb, httptools
 from platformcode import autorenumber, logger, config
 import random, string
-try:
-    import urlparse
-except:
-    import urllib.parse as urlparse
+import urllib.parse as urlparse
 
 host = 'https://www.vvvvid.it'
 
@@ -304,7 +301,4 @@ def loadjs(url):
 
 
 def encode(text):
-    if sys.version_info[0] >= 3:
-        return text
-    else:
-        return text.encode('utf8')
+    return text

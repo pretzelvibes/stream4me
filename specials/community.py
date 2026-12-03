@@ -573,11 +573,7 @@ def get_search_menu(item, json='', itemlist=[], channel_name=''):
 
 def submenu(item, json, key, itemlist=[], filter_list=[]):
     logger.debug(item)
-    import sys
-    if sys.version_info[0] >= 3:
-        from concurrent import futures
-    else:
-        from concurrent_py2 import futures
+    from concurrent import futures
 
     if item.description:
         if type(item.description) == dict:

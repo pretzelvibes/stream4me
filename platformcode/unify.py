@@ -5,11 +5,8 @@
 # Tools responsible for unifying different types of data obtained from the pages
 # ----------------------------------------------------------
 
-# from builtins import str
 import sys, os, unicodedata, re
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 from platformcode import config, logger
 from core.item import Item
@@ -149,9 +146,9 @@ def remove_format(string):
 
 
 def normalize(string):
-    if not PY3 and isinstance(string, str):
+    if isinstance(string, bytes):
         string = string.decode('utf-8')
-    normal = ''.join((c for c in unicodedata.normalize('NFD', unicode(string)) if unicodedata.category(c) != 'Mn'))
+    normal = ''.join((c for c in unicodedata.normalize('NFD', string) if unicodedata.category(c) != 'Mn'))
     return normal
 
 
@@ -553,15 +550,10 @@ def title_format(item):
     if visto:
         try:
             check = u'\u221a'
-
-            title = '[B][COLOR limegreen][%s][/COLOR][/B] %s' % (check, item.title.decode('utf-8'))
-            item.title = title.encode('utf-8')
-            if PY3: item.title = item.title.decode('utf-8')
+            item.title = '[B][COLOR limegreen][%s][/COLOR][/B] %s' % (check, item.title)
         except:
             check = 'v'
-            title = '[B][COLOR limegreen][%s][/COLOR][/B] %s' % (check, item.title.decode('utf-8'))
-            item.title = title.encode('utf-8')
-            if PY3: item.title = item.title.decode('utf-8')
+            item.title = '[B][COLOR limegreen][%s][/COLOR][/B] %s' % (check, item.title)
 
     return item
 

@@ -12,11 +12,7 @@ from platformcode import config, logger
 import sys
 
 from platformcode.logger import debug
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
-
+from concurrent import futures
 # rimanda a .today che contiene tutti link a .plus
 # def findhost(url):
 #     permUrl = httptools.downloadpage('https://www.cinemalibero.online/', follow_redirects=False).headers

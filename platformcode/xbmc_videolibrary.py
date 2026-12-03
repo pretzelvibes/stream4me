@@ -2,18 +2,9 @@
 # ------------------------------------------------------------
 # XBMC Library Tools
 # ------------------------------------------------------------
-# from future import standard_library
-# standard_library.install_aliases()
-#from builtins import str
 import sys, os, threading, time, re, math, xbmc, xbmcgui
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    import urllib.request as urllib2                                # Es muy lento en PY2.  En PY3 es nativo
-else:
-    import urllib2                                                  # Usamos el nativo de PY2 que es más rápido
-
+import urllib.request as urllib2
 from core import filetools, jsontools, support
 from platformcode import config, logger, platformtools
 from core import scrapertools
@@ -464,9 +455,7 @@ def mark_content_as_watched_on_addon(path):
         elif playCount >= 1:
             playCount_final = 1
 
-        elif not PY3 and isinstance(title_plain, (str, unicode)):
-            title_plain = title_plain.decode("utf-8").encode("utf-8")   # We do this because if it doesn't generate this: u'title_plain '
-        elif PY3 and isinstance(title_plain, bytes):
+        elif isinstance(title_plain, bytes):
             title_plain = title_plain.decode('utf-8')
         item.library_playcounts.update({title_plain: playCount_final})  # update the .nfo playCount
 
@@ -619,10 +608,7 @@ def set_content(content_type, silent=False, custom=False):
         values.append(r['addonid'])
     if not custom:
         if content_type == 'movie':
-            if PY3:
-                seleccion = values.index('metadata.themoviedb.org.python')
-            else:
-                seleccion = values.index('metadata.themoviedb.org')
+            seleccion = values.index('metadata.themoviedb.org.python')
         else:
             seleccion = values.index('metadata.tvshows.themoviedb.org.python')
     else:
@@ -1128,10 +1114,7 @@ def update_sources(new='', old=''):
                 remove.removeChild(parent)
 
         # write changes
-        if sys.version_info[0] >= 3: #PY3
-            filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]))
-        else:
-            filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]), vfs=False)
+        filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]))
         logger.debug("The path %s has been removed from sources.xml" % old)
 
     if new:
@@ -1171,10 +1154,7 @@ def update_sources(new='', old=''):
         video_node.appendChild(source_node)
 
         # write changes
-        if sys.version_info[0] >= 3: #PY3
-            filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]))
-        else:
-            filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]), vfs=False)
+        filetools.write(SOURCES_PATH, '\n'.join([x for x in xmldoc.toprettyxml().splitlines() if x.strip()]))
         logger.debug("The path %s has been added to sources.xml" % new)
 
 

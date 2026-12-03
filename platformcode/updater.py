@@ -2,7 +2,7 @@
 import io
 import os
 import shutil
-from lib.six import BytesIO
+from io import BytesIO
 
 from core import filetools
 from platformcode import config, logger, platformtools
@@ -10,13 +10,8 @@ import json
 import xbmc
 import re
 from lib import githash
-try:
-    import urllib.request as urllib
-except ImportError:
-    import urllib
+import urllib.request as urllib
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 addon = config.__settings__
 addonname = addon.getAddonInfo('name')
 
@@ -230,10 +225,8 @@ def getSha(path):
 
 
 def getShaStr(str):
-    if PY3:
-        return githash.blob_hash(BytesIO(str.encode('utf-8')), len(str.encode('utf-8'))).hexdigest()
-    else:
-        return githash.blob_hash(BytesIO(str), len(str)).hexdigest()
+    data = str.encode('utf-8')
+    return githash.blob_hash(BytesIO(data), len(data)).hexdigest()
 
 
 

@@ -5,14 +5,7 @@
 # Based on code from the Mega add-on (xbmchub.com)
 # ---------------------------------------------------------------------------
 
-from __future__ import division
-from future import standard_library
-standard_library.install_aliases()
-#from builtins import str
-from past.utils import old_div
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import urllib.request, urllib.parse, urllib.error, os, re, socket, threading, time, xbmc, xbmcgui
 from core import downloadtools
@@ -42,7 +35,7 @@ def download_and_play(url, file_name, download_path):
 
         while not cancelled and download_thread.is_alive():
             dialog.update(download_thread.get_progress(), config.get_localized_string(60313) + '\n' +
-                          config.get_localized_string(60314) + str(int(old_div(download_thread.get_speed(), 1024))) + " KB/s " + str(
+                          config.get_localized_string(60314) + str(int(download_thread.get_speed() / 1024)) + " KB/s " + str(
                               download_thread.get_actual_size()) + config.get_localized_string(60316) + str( download_thread.get_total_size()) + "MB",
                           config.get_localized_string(60202) % (str(downloadtools.sec_to_hms(download_thread.get_remaining_time()))))
             xbmc.sleep(1000)
@@ -313,10 +306,10 @@ class DownloadThread(threading.Thread):
                         bloqueleido = connexion.read(blocksize)
                         after = time.time()
                         if (after - before) > 0:
-                            self.velocidad = old_div(len(bloqueleido), ((after - before)))
+                            self.velocidad = len(bloqueleido) / (after - before)
                             falta = totalfichero - grabado
                             if self.velocidad > 0:
-                                self.tiempofalta = old_div(falta, self.velocidad)
+                                self.tiempofalta = falta / self.velocidad
                             else:
                                 self.tiempofalta = 0
                         break

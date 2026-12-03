@@ -3,7 +3,6 @@
 # -*- Created for Alfa-addon -*-
 # -*- By the Alfa Develop Group -*
 
-#from builtins import str
 
 import os, xbmc
 from core import httptools,  jsontools
@@ -12,8 +11,7 @@ from platformcode import config, logger
 from threading import Thread
 
 import sys
-if sys.version_info[0] >= 3: from concurrent import futures
-else: from concurrent_py2 import futures
+from concurrent import futures
 
 client_id = "502bd1660b833c1ae69828163c0848e84e9850061e5529f30930e7356cae73b1"
 client_secret = "1d30d5b24acf223a5e1ab6c61d08b69992d98ed5b0c7e26b052b5e6a592035a4"

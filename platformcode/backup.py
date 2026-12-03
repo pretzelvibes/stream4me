@@ -11,15 +11,13 @@ from platformcode import logger, config, platformtools, xbmc_videolibrary
 from distutils.dir_util import copy_tree
 from specials import videolibrary
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-temp_path = unicode(xbmc.translatePath("special://userdata/addon_data/plugin.video.s4me/temp/"))
-videolibrary_temp_path = unicode(xbmc.translatePath("special://userdata/addon_data/plugin.video.s4me/temp/videolibrary"))
-movies_path = unicode(filetools.join(videolibrary_temp_path, "movies"))
-tvshows_path = unicode(filetools.join(videolibrary_temp_path, "tvshows"))
-videolibrary_movies_path = unicode(videolibrarytools.MOVIES_PATH)
-videolibrary_tvshows_path = unicode(videolibrarytools.TVSHOWS_PATH)
+temp_path = str(xbmc.translatePath("special://userdata/addon_data/plugin.video.s4me/temp/"))
+videolibrary_temp_path = str(xbmc.translatePath("special://userdata/addon_data/plugin.video.s4me/temp/videolibrary"))
+movies_path = str(filetools.join(videolibrary_temp_path, "movies"))
+tvshows_path = str(filetools.join(videolibrary_temp_path, "tvshows"))
+videolibrary_movies_path = str(videolibrarytools.MOVIES_PATH)
+videolibrary_tvshows_path = str(videolibrarytools.TVSHOWS_PATH)
 
 
 def export_videolibrary(item):
@@ -28,7 +26,7 @@ def export_videolibrary(item):
     zip_file_folder = platformtools.dialog_browse(3, config.get_localized_string(80002))
     if zip_file_folder == "":
         return
-    zip_file = unicode(xbmc.translatePath(zip_file_folder + "S4Me_video_library-" + str(datetime.date.today()) + ".zip"))
+    zip_file = str(xbmc.translatePath(zip_file_folder + "S4Me_video_library-" + str(datetime.date.today()) + ".zip"))
 
     p_dialog = platformtools.dialog_progress_bg(config.get_localized_string(20000), config.get_localized_string(80003))
     # p_dialog.update(0)
@@ -56,7 +54,7 @@ def export_videolibrary(item):
 def import_videolibrary(item):
     logger.info()
 
-    zip_file = unicode(platformtools.dialog_browse(1, config.get_localized_string(80005), mask=".zip"))
+    zip_file = str(platformtools.dialog_browse(1, config.get_localized_string(80005), mask=".zip"))
     if zip_file == "":
         return
     if not platformtools.dialog_yesno(config.get_localized_string(20000), config.get_localized_string(80006)):

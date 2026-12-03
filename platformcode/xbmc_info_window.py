@@ -5,11 +5,7 @@ import xbmcgui, sys
 from core.tmdb import Tmdb
 from platformcode import config, logger
 from core import filetools
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
-
+from concurrent import futures
 BACKGROUND = 30000
 LOADING = 30001
 SELECT = 30002

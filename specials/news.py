@@ -3,13 +3,10 @@
 # Channel for recent videos on several channels
 # ------------------------------------------------------------
 
-#from builtins import str
 import sys
 
 from core.support import typo
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import glob, os, re, time
 from threading import Thread

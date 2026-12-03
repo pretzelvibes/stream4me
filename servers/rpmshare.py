@@ -3,11 +3,9 @@
 
 from core import httptools, scrapertools, support
 from platformcode import logger, config
-from six.moves import urllib_parse
+from urllib import parse as urllib_parse
 import sys, json, re
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str
 
 # Importa libreria AES
 AES_AVAILABLE = False

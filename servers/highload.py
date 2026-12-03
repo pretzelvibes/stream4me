@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-try:
-    from urllib.parse import urlparse
-except:
-    from urlparse import urlparse
+from urllib.parse import urlparse
 
 from core import httptools, support
 from platformcode import logger, config

@@ -1779,7 +1779,7 @@ def imagenes(item):
         for key, value in item.images.items():
             if key == "tmdb" and "Tmdb" in item.title:
                 if item.folder:
-                    for Type, child in value.iteritems():
+                    for Type, child in value.items():
                         for i, imagen in enumerate(child):
                             thumb = 'https://image.tmdb.org/t/p/w500' + imagen["file_path"]
                             fanart = 'https://image.tmdb.org/t/p/original' + imagen["file_path"]
@@ -1791,7 +1791,7 @@ def imagenes(item):
 
             elif key == "fanart.tv":
                 if item.folder:
-                    for Type, child in value.iteritems():
+                    for Type, child in value.items():
                         for i, imagen in enumerate(child):
                             thumb = imagen["url"].replace("/fanart/", "/preview/")
                             fanart = imagen["url"]

@@ -10,13 +10,7 @@ from platformcode.launcher import run
 from threading import Thread
 from specials.search import save_search
 
-if sys.version_info[0] >= 3:
-    PY3 = True
-    from concurrent import futures
-else:
-    PY3 = False
-    from concurrent_py2 import futures
-
+from concurrent import futures
 info_language = ["de", "en", "es", "fr", "it", "pt"] # from videolibrary.json
 def_lang = info_language[config.get_setting("info_language", "videolibrary")]
 close_action = False

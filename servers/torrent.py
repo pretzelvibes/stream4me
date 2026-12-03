@@ -8,11 +8,7 @@ from platformcode import config, platformtools, logger
 from lib.guessit import guessit
 from lib.torrentool.api import Torrent
 
-if sys.version_info[0] >= 3:
-    import urllib.parse as urllib
-else:
-    import urllib
-
+import urllib.parse as urllib
 monitor = filetools.join(config.get_data_path(), 'elementum_monitor.json')
 extensions_list = ['.aaf', '.3gp', '.asf', '.avi', '.flv', '.mpeg', '.m1v', '.m2v', '.m4v', '.mkv', '.mov', '.mpg', '.mpe', '.mp4', '.ogg', '.wmv']
 

@@ -5,7 +5,6 @@
 
 import uuid
 import datetime
-import six
 from platformcode import logger, config
 from core.item import Item
 from core import support, httptools
@@ -137,13 +136,9 @@ def mainlist(item):
 
 @support.menu
 def category(item):
-    if not six.PY2:
-        menu = [(it['name'], ['/it/on-demand', 'peliculas', it['items']])
-                for it in httptools.downloadpage(vod_url).json['categories'][1:]]
-        menu.sort(key=lambda item: item[0])
-    else:
-        menu = sorted([(it['name'], ['/it/on-demand', 'peliculas', it['items']])
-                       for it in httptools.downloadpage(vod_url).json['categories'][1:]])
+    menu = [(it['name'], ['/it/on-demand', 'peliculas', it['items']])
+            for it in httptools.downloadpage(vod_url).json['categories'][1:]]
+    menu.sort(key=lambda item: item[0])
     return locals()
 
 def live(item):

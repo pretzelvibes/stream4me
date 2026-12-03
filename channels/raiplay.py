@@ -10,13 +10,8 @@ import requests, sys
 from core import jsontools, scrapertools, support, httptools
 from platformcode import logger
 
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-    from urllib.parse import urlencode
-else:
-    from concurrent_py2 import futures
-    from urllib import urlencode
-
+from concurrent import futures
+from urllib.parse import urlencode
 host = support.config.get_channel_url()
 
 @support.menu

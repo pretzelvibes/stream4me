@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-from six.moves import urllib
+import urllib.parse as urllib
 
 from core import httptools, support
 from core import scrapertools

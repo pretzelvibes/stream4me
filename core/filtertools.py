@@ -3,7 +3,6 @@
 # filtertools - is responsible for filtering results
 # ------------------------------------------------------------
 
-from builtins import object
 
 from core import jsontools
 from core.item import Item

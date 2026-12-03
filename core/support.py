@@ -3,19 +3,10 @@
 # support functions that are needed by many channels, to no repeat the same code
 import base64, inspect, os, re, sys
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
-if PY3:
-    from concurrent import futures
-    from urllib.request import Request, urlopen
-    import urllib.parse as urlparse
-    from urllib.parse import urlencode
-else:
-    from concurrent_py2 import futures
-    import urlparse
-    from urllib2 import Request, urlopen
-    from urllib import urlencode
-
+from concurrent import futures
+from urllib.request import Request, urlopen
+import urllib.parse as urlparse
+from urllib.parse import urlencode
 from time import time
 from core import filetools, httptools, scrapertools, servertools, tmdb, channeltools
 from core.item import Item
@@ -180,13 +171,13 @@ def regexDbg(item, patron, headers, data=''):
             html = data
         headers = {'content-type': 'application/json'}
         data = {
-            'regex': patron if PY3 else patron.decode('utf-8'),
+            'regex': patron,
             'flags': 'gm',
-            'testString': html if PY3 else html.decode('utf-8'),
+            'testString': html,
             'delimiter': '"""',
             'flavor': 'python'
         }
-        data = json.dumps(data).encode() if PY3 else json.dumps(data, encoding='latin1')
+        data = json.dumps(data).encode()
         r = Request(url + '/api/regex', data, headers=headers)
         r = urlopen(r).read()
         permaLink = json.loads(r)['permalinkFragment']
@@ -1095,7 +1086,7 @@ def match_dbg(data, patron):
         'delimiter': '"""',
         'flavor': 'python'
     }
-    js = json.dumps(data).encode() if PY3 else json.dumps(data, encoding='latin1')
+    js = json.dumps(data).encode()
     r = Request(url + '/api/regex', js, headers=headers)
     r = urlopen(r).read()
     permaLink = json.loads(r)['permalinkFragment']
@@ -1450,8 +1441,6 @@ def addQualityTag(item, itemlist, data, patron):
             "RESYNC": "il film è stato lavorato e re sincronizzato con una traccia audio. A volte potresti riscontrare una mancata sincronizzazione tra audio e video.",
         }
         qualityStr = scrapertools.find_single_match(data, patron).strip().upper()
-        # if PY3: qualityStr = qualityStr.encode('ascii', 'ignore')
-        if not PY3: qualityStr = qualityStr.decode('unicode_escape').encode('ascii', 'ignore')
 
         if qualityStr:
             try:

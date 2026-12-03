@@ -12,13 +12,8 @@ import uuid, datetime, xbmc
 import requests, sys
 from core import jsontools, support, httptools
 
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-    from urllib.parse import urlencode, quote
-else:
-    from concurrent_py2 import futures
-    from urllib import urlencode, quote
-
+from concurrent import futures
+from urllib.parse import urlencode, quote
 host = 'https://mediasetinfinity.mediaset.it'
 loginUrl = 'https://api-ott-prod-fe.mediaset.net/PROD/play/idm/anonymous/login/v2.0'
 recoUrl = 'https://api-ott-prod-fe.mediaset.net/PROD/play/reco/anonymous/v2.0'

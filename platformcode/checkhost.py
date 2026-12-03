@@ -5,10 +5,7 @@ import xbmcaddon
 from platformcode import config, logger
 import requests
 import sys
-if sys.version_info[0] >= 3:
-    from lib.httplib2 import py3 as httplib2
-else:
-    from lib.httplib2 import py2 as httplib2
+from lib.httplib2 import py3 as httplib2
 import socket
 
 addon = xbmcaddon.Addon("plugin.video." + config.PLUGIN_NAME)

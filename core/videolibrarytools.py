@@ -3,10 +3,7 @@
 # Common Library Tools
 # ------------------------------------------------------------
 
-#from builtins import str
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import errno, math, traceback, re, os
 
@@ -130,10 +127,7 @@ def save_movie(item, silent=False):
 
     base_name = base_name.lstrip('.')
 
-    if not PY3:
-        base_name = unicode(filetools.validate_path(base_name.replace('/', '-')), "utf8").encode("utf8")
-    else:
-        base_name = filetools.validate_path(base_name.replace('/', '-'))
+    base_name = filetools.validate_path(base_name.replace('/', '-'))
 
     if config.get_setting("lowerize_title", "videolibrary"):
         base_name = base_name.lower()
@@ -476,10 +470,7 @@ def save_tvshow(item, episodelist, silent=False, override_active = False):
 
     base_name = base_name.lstrip('.')
 
-    if not PY3:
-        base_name = unicode(filetools.validate_path(base_name.replace('/', '-')), "utf8").encode("utf8")
-    else:
-        base_name = filetools.validate_path(base_name.replace('/', '-'))
+    base_name = filetools.validate_path(base_name.replace('/', '-'))
 
 
     if config.get_setting("lowerize_title", "videolibrary"):

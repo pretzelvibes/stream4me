@@ -3,18 +3,9 @@
 # Item is the object we use for representing data 
 # --------------------------------------------------------------------------------
 
-#from builtins import str
-from future.builtins import object
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    #from future import standard_library
-    #standard_library.install_aliases()
-    import urllib.parse as urllib                               # It is very slow in PY2. In PY3 it is native
-else:
-    import urllib                                               # We use the native of PY2 which is faster
+import urllib.parse as urllib
 from core.scrapertools import unescape
 
 import base64
@@ -49,7 +40,6 @@ class InfoLabels(dict):
         else:
             super(InfoLabels, self).__setitem__(name, value)
 
-    # Python 2.4
     def __getitem__(self, key):
         try:
             return super(InfoLabels, self).__getitem__(key)
@@ -167,7 +157,7 @@ class Item(object):
         """
         Function called when modifying any attribute of the item, modifies some attributes based on the modified data.
         """
-        if PY3: name = self.toutf8(name)
+        name = self.toutf8(name)
         value = self.toutf8(value)
         if name == "__dict__":
             for key in value:
@@ -331,12 +321,12 @@ class Item(object):
                     valor = dic[var].tostring(',\r\t\t')
                 else:
                     valor = dic[var].tostring()
-            elif PY3 and isinstance(dic[var], bytes):
+            elif isinstance(dic[var], bytes):
                 valor = "'%s'" % dic[var].decode('utf-8')
             else:
                 valor = str(dic[var])
 
-            if PY3 and isinstance(var, bytes):
+            if isinstance(var, bytes):
                 var = var.decode('utf-8')
             ls.append(var + "= " + valor)
 
@@ -457,13 +447,11 @@ class Item(object):
         @param value: value to decode
         @type value: str
         """
-        try:
-            unicode_title = unicode(value, "utf8", "ignore")
-            return unescape(unicode_title).encode("utf8")
-        except:
-            if PY3 and isinstance(value, bytes):
-                value = value.decode("utf8")
-            return value
+        if isinstance(value, bytes):
+            value = value.decode("utf8", "ignore")
+        elif not isinstance(value, str):
+            value = str(value)
+        return unescape(value)
 
     def toutf8(self, *args):
         """
@@ -474,15 +462,7 @@ class Item(object):
         else:
             value = self.__dict__
 
-        if isinstance(value, unicode):
-            value = value.encode("utf8")
-            if PY3: value = value.decode("utf8")
-            return value
-
-        elif not PY3 and isinstance(value, str):
-            return unicode(value, "utf8", "ignore").encode("utf8")
-
-        elif PY3 and isinstance(value, bytes):
+        if isinstance(value, bytes):
             return value.decode("utf8")
 
         elif isinstance(value, list):
@@ -495,8 +475,6 @@ class Item(object):
             for key in value:
                 value_unc = self.toutf8(value[key])
                 key_unc = self.toutf8(key)
-                #if isinstance(key, unicode):
-                #    key = key.encode("utf8")
 
                 newdct[key_unc] = value_unc
 

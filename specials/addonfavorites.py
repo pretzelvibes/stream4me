@@ -15,13 +15,9 @@
 # - Modify platformtools.py to control the context menu and add "Save link" in set_context_commands
 # ------------------------------------------------------------
 
-# from builtins import str
 import sys
 
 from lib import requests
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
-from builtins import object
 
 import os, re
 from datetime import datetime
@@ -59,10 +55,8 @@ def save_log_lista_shared(msg):
 # Clean text to use as file name
 def text_clean(txt, disallowed_chars = '[^a-zA-Z0-9\-_()\[\]. ]+', blank_char = ' '):
     import unicodedata
-    try:
-        txt = unicode(txt, 'utf-8')
-    except NameError: # unicode is a default on python 3
-        pass
+    if isinstance(txt, bytes):
+        txt = txt.decode('utf-8', 'ignore')
     txt = unicodedata.normalize('NFKD', txt).encode('ascii', 'ignore')
     txt = txt.decode('utf-8').strip()
     if blank_char != ' ': txt = txt.replace(' ', blank_char)
@@ -754,8 +748,6 @@ def compartir_lista(item):
         progreso.update(10, config.get_localized_string(70645) + '\n' + config.get_localized_string(70646))
 
         # Sending the file to tinyupload using multipart / form-data
-        from future import standard_library
-        standard_library.install_aliases()
         from lib import MultipartPostHandler
         import urllib.request, urllib.error
         opener = urllib.request.build_opener(MultipartPostHandler.MultipartPostHandler)

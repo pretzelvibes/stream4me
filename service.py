@@ -8,10 +8,7 @@ import threading
 import traceback
 import xbmc
 
-try:
-    from urllib.parse import urlsplit
-except ImportError:
-    from urlparse import urlsplit
+from urllib.parse import urlsplit
 # on kodi 18 its xbmc.translatePath, on 19 xbmcvfs.translatePath
 try:
     import xbmcvfs

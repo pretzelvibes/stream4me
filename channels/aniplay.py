@@ -3,11 +3,7 @@ from core import httptools, scrapertools, support, tmdb, jsontools
 from inspect import stack
 
 import sys
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
-
+from concurrent import futures
 host = config.get_channel_url()
 sort = ['views', 'title', 'episodeNumber', 'startDate', 'endDate', 'createdDate'][config.get_setting('sort', 'aniplay')]
 order = 'asc' if config.get_setting('order', 'aniplay') else 'desc'

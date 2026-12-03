@@ -9,10 +9,7 @@ from platformcode import config, platformtools
 from platformcode.logger import log
 from core.scrapertools import decodeHtmlentities, htmlclean
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True
-if PY3: from concurrent import futures
-else: from concurrent_py2 import futures
+from concurrent import futures
 
 info_list = []
 SearchWindows = []

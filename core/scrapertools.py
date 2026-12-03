@@ -3,16 +3,11 @@
 # Scraper tools for reading and processing web elements
 # --------------------------------------------------------------------------------
 
-#from future import standard_library
-#standard_library.install_aliases()
-#from builtins import str
-#from builtins import chr
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import re
 import time
+import urllib.parse as urlparse
 
 # from core import httptools
 from core.entities import html5
@@ -84,13 +79,11 @@ def decodeHtmlentities(data):
                 break
 
         if match.group(1) == "#" and ent.replace(";", "").isdigit():
-            ent = unichr(int(ent.replace(";", "")))
-            return ent if PY3 else ent.encode('utf-8')
+            return chr(int(ent.replace(";", "")))
         else:
             cp = html5.get(ent)
             if cp:
-                if PY3: return cp + res
-                else: return cp.decode("unicode-escape").encode('utf-8') + res
+                return cp + res
             else:
                 return match.group()
 
@@ -115,11 +108,9 @@ def unescape(text):
             # character reference
             try:
                 if text[:3] == "&#x":
-                    ret = unichr(int(text[3:-1], 16))
-                    return ret if PY3 else ret.encode("utf-8")
+                    return chr(int(text[3:-1], 16))
                 else:
-                    ret = unichr(int(text[2:-1]))
-                    return ret if PY3 else ret.encode("utf-8")
+                    return chr(int(text[2:-1]))
 
             except ValueError:
                 logger.error("error de valor")
@@ -127,11 +118,8 @@ def unescape(text):
         else:
             # named entity
             try:
-                if PY3:
-                    import html.entities as htmlentitydefs
-                else:
-                    import htmlentitydefs
-                ret = unichr(htmlentitydefs.name2codepoint[text[1:-1]]).encode("utf-8")
+                import html.entities as htmlentitydefs
+                ret = chr(htmlentitydefs.name2codepoint[text[1:-1]])
             except KeyError:
                 logger.error("keyerror")
                 pass
@@ -142,52 +130,6 @@ def unescape(text):
         return ret  # leave as is
 
     return re.sub("&#?\w+;", fixup, str(text))
-
-    # Convert html codes "&ntilde;" and replace it with "ñ" unicode utf-8 character
-
-
-# def decodeHtmlentities(string):
-#     string = entitiesfix(string)
-#     entity_re = re.compile("&(#?)(\d{1,5}|\w{1,8});")
-
-#     def substitute_entity(match):
-#         if PY3:
-#             from html.entities import name2codepoint as n2cp
-#         else:
-#             from htmlentitydefs import name2codepoint as n2cp
-#         ent = match.group(2)
-#         if match.group(1) == "#":
-#             return unichr(int(ent)).encode('utf-8')
-#         else:
-#             cp = n2cp.get(ent)
-
-#             if cp:
-#                 return unichr(cp).encode('utf-8')
-#             else:
-#                 return match.group()
-
-#     return entity_re.subn(substitute_entity, string)[0]
-
-
-# def entitiesfix(string):
-#     # Las entidades comienzan siempre con el símbolo & , y terminan con un punto y coma ( ; ).
-#     string = string.replace("&aacute", "&aacute;")
-#     string = string.replace("&eacute", "&eacute;")
-#     string = string.replace("&iacute", "&iacute;")
-#     string = string.replace("&oacute", "&oacute;")
-#     string = string.replace("&uacute", "&uacute;")
-#     string = string.replace("&Aacute", "&Aacute;")
-#     string = string.replace("&Eacute", "&Eacute;")
-#     string = string.replace("&Iacute", "&Iacute;")
-#     string = string.replace("&Oacute", "&Oacute;")
-#     string = string.replace("&Uacute", "&Uacute;")
-#     string = string.replace("&uuml", "&uuml;")
-#     string = string.replace("&Uuml", "&Uuml;")
-#     string = string.replace("&ntilde", "&ntilde;")
-#     string = string.replace("&#191", "&#191;")
-#     string = string.replace("&#161", "&#161;")
-#     string = string.replace(";;", ";")
-#     return string
 
 
 def htmlclean(cadena):
@@ -361,9 +303,11 @@ def remove_show_from_title(title, show):
     # Remove program name from title
     if slugify(title).startswith(slugify(show)):
 
-        # Convert to unicode first, or encoding is lost
-        title = unicode(title, "utf-8", "replace")
-        show = unicode(show, "utf-8", "replace")
+        # Decode bytes to unicode when needed
+        if isinstance(title, bytes):
+            title = title.decode("utf-8", "replace")
+        if isinstance(show, bytes):
+            show = show.decode("utf-8", "replace")
         title = title[len(show):].strip()
 
         if title.startswith("-"):
@@ -372,19 +316,10 @@ def remove_show_from_title(title, show):
         if title == "":
             title = str(time.time())
 
-        # Return to utf-8
-        title = title.encode("utf-8", "ignore")
-        show = show.encode("utf-8", "ignore")
-
     return title
 
 
 def get_filename_from_url(url):
-    if PY3:
-        import urllib.parse as urlparse                             # It is very slow in PY2. In PY3 it is native
-    else:
-        import urlparse                                             # We use the native of PY2 which is faster
-
     parsed_url = urlparse.urlparse(url)
     try:
         filename = parsed_url.path
@@ -402,11 +337,6 @@ def get_filename_from_url(url):
 
 
 def get_domain_from_url(url):
-    if PY3:
-       import urllib.parse as urlparse                             # It is very slow in PY2. In PY3 it is native
-    else:
-       import urlparse                                             # We use the native of PY2 which is faster
-
     parsed_url = urlparse.urlparse(url)
     try:
         filename = parsed_url.netloc

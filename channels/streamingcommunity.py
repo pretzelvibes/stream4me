@@ -4,20 +4,13 @@
 # ------------------------------------------------------------
 
 import json, re, sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True
 
-if PY3: import urllib.parse as urllib_parse
-else: import urlparse as urllib_parse
+import urllib.parse as urllib_parse
 
 from core import support, channeltools, httptools, jsontools
 from platformcode import logger, config
 
-if sys.version_info[0] >= 3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
-
+from concurrent import futures
 host = support.config.get_channel_url()
 
 

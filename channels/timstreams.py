@@ -16,22 +16,12 @@ import time
 import zlib
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta
+from io import BytesIO
 
-PY3 = sys.version_info[0] >= 3
 
-# Compatibilità Python 2 (Kodi 18 e precedenti) / Python 3 (Kodi 19+)
-if PY3:
-    import http.server as http_server
-    import socketserver
-    from urllib.parse import parse_qs, quote, urljoin, urlparse
-    _range = range
-else:
-    import BaseHTTPServer as http_server
-    import SocketServer as socketserver
-    from urlparse import parse_qs, urljoin, urlparse
-    from urllib import quote
-    _range = xrange
-
+import http.server as http_server
+import socketserver
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 from core import support, httptools
 from platformcode import logger
 
@@ -133,14 +123,8 @@ def _site_url(url):
     return url
 
 
-if PY3:
-    def _byte(buf, index):
-        return buf[index]
-else:
-    def _byte(buf, index):
-        return ord(buf[index])
-
-
+def _byte(buf, index):
+    return buf[index]
 # ============================================================
 # HTTP (sessioni riutilizzate per thread: meno handshake TLS)
 # ============================================================
@@ -226,7 +210,7 @@ def _http_get(url, headers=None, timeout=25, referer=None, retries=1):
         request_headers.update(headers)
 
     last_error = None
-    for attempt in _range(retries + 1):
+    for attempt in range(retries + 1):
         try:
             return session.get(url, headers=request_headers, timeout=timeout)
         except Exception as exc:
@@ -776,7 +760,7 @@ def _unpack_ticket(data, ticket):
     token_len = len(token)
     first = raw[0]
     output = bytearray()
-    for index in _range(1, len(raw)):
+    for index in range(1, len(raw)):
         output.append(
             raw[index]
             ^ ord(token[(index - 1) % token_len])
@@ -791,7 +775,7 @@ def _extract_media_playlist(url, referer):
     Restituisce (url_playlist, testo).
     """
     text = _http_get(url, referer=referer, timeout=(5, 15)).text
-    for _ in _range(3):
+    for _ in range(3):
         if '#EXT-X-STREAM-INF' not in text and '#EXT-X-MEDIA:' not in text:
             return url, text
         variant = next(
@@ -918,7 +902,7 @@ def _bundle_strings(js):
         return []
     start = js.find('[', start)
     depth = 0
-    for position in _range(start, len(js)):
+    for position in range(start, len(js)):
         char = js[position]
         if char == '[':
             depth += 1
@@ -955,7 +939,7 @@ def _bundle_host(js):
         return ''
     size = len(strings)
     solved = False
-    for _ in _range(size + 1):
+    for _ in range(size + 1):
         def parse_int(match):
             text = _bundle_decode(
                 strings[(int(match.group(1), 0) - offset) % size]
@@ -1116,11 +1100,6 @@ def _pil_image():
 
 
 def _pil_payload(Image, data):
-    try:
-        from io import BytesIO
-    except ImportError:
-        from StringIO import StringIO as BytesIO
-
     image = Image.open(BytesIO(data))
     try:
         tobytes = getattr(image, 'tobytes', None)
@@ -1140,7 +1119,7 @@ def _unfilter_png(data, width, height, bpp):
     output = bytearray(height * stride)
     previous = None
     position = 0
-    rng = _range
+    rng = range
 
     for row_index in rng(height):
         filter_type = _byte(data, position)
@@ -1291,7 +1270,7 @@ def decode_segment(data):
                 # sulle bytearray: molto più lento ma sempre corretto.
                 payload = bytes().join(
                     payload[index:index + keep]
-                    for index in _range(0, len(payload), bpp)
+                    for index in range(0, len(payload), bpp)
                 )
 
     if 0 <= kwln <= len(payload):
@@ -1409,7 +1388,7 @@ _LIVE_PRIME_WAIT = 25.0
 
 def _random_sid():
     sid = binascii.hexlify(os.urandom(8))
-    return sid.decode('ascii') if PY3 else sid
+    return sid.decode('ascii')
 
 
 def _rewrite_playlist(text, base_url, prefix):
@@ -1886,7 +1865,7 @@ def _live_prime():
     base_url = ''
     try:
         url = _PROXY.get('media_url') or ''
-        for attempt in _range(_LIVE_PRIME_TRIES):
+        for attempt in range(_LIVE_PRIME_TRIES):
             try:
                 text, base_url = _fetch_playlist_once(url)
                 break

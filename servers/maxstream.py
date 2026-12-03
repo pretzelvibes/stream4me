@@ -1,9 +1,6 @@
 import ast ,sys
 import base64 
-if sys .version_info [0 ]>=3 :
-    import urllib .parse as urlparse 
-else :
-    import urlparse 
+import urllib .parse as urlparse 
 from core import httptools ,scrapertools ,support 
 from lib import jsunpack 
 from platformcode import logger ,config ,platformtools 

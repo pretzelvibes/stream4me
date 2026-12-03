@@ -3,12 +3,7 @@
 # Download manager
 # ------------------------------------------------------------
 
-from __future__ import division
-#from builtins import str
 import sys, os
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
-from past.utils import old_div
 
 import re, time, unicodedata, xbmc
 
@@ -69,7 +64,7 @@ def mainlist(item):
                 else:
                     s = [x for x in itemlist if x.contentSerieName == i.contentSerieName and x.contentChannel == i.contentChannel][0]
                     s.downloadProgress.append(i.downloadProgress)
-                    downloadProgress = old_div(sum(s.downloadProgress), len(s.downloadProgress))
+                    downloadProgress = sum(s.downloadProgress) // len(s.downloadProgress)
 
                     if not s.downloadStatus in [STATUS_CODES.error, STATUS_CODES.canceled] and not i.downloadStatus in [
                         STATUS_CODES.completed, STATUS_CODES.stoped]:
@@ -468,7 +463,7 @@ def get_server_position(server):
         servers = {}
 
     if server in servers:
-        pos = [s for s in sorted(servers, key=lambda x: (old_div(sum(servers[x]["speeds"]), (len(servers[x]["speeds"]) or 1)), float(sum(servers[x]["success"])) / ( len(servers[x]["success"]) or 1)), reverse=True)]
+        pos = [s for s in sorted(servers, key=lambda x: (sum(servers[x]["speeds"]) / (len(servers[x]["speeds"]) or 1), float(sum(servers[x]["success"])) / ( len(servers[x]["success"]) or 1)), reverse=True)]
         return pos.index(server) + 1
     else:
         return 0
@@ -491,10 +486,6 @@ def get_match_list(data, match_list, order_list=None, only_ascii=False, ignoreca
     match_dict = dict()
     matches = []
 
-    # We pass the string to unicode
-    if not PY3:
-        data = unicode(data, "utf8")
-
     # We pass the dictionary to {"String 1": "ID1", "String 2", "ID1", "String 4", "ID2"} and we pass them to unicode
     for key in match_list:
         if order_list and not key in order_list:
@@ -502,10 +493,7 @@ def get_match_list(data, match_list, order_list=None, only_ascii=False, ignoreca
         for value in match_list[key]:
             if value in match_dict:
                 raise Exception("Duplicate word in list: '%s'" % value)
-            if not PY3:
-                match_dict[unicode(value, "utf8")] = key
-            else:
-                match_dict[value] = key
+            match_dict[value] = key
 
     # If ignorecase = True, we pass everything to capital letters
     if ignorecase:
@@ -582,10 +570,7 @@ def download_hls(url, item):
     qui usiamo core/hlsdl (ffmpeg -c copy, fallback Python in .ts).
     Ritorna lo stesso dict di download_from_url."""
     from core import hlsdl
-    if PY3:
-        from urllib.parse import parse_qs
-    else:
-        from urlparse import parse_qs
+    from urllib.parse import parse_qs
 
     info("HLS download:", url)
 
@@ -1181,7 +1166,7 @@ def save_download_tvshow(item):
         progreso.update(0, config.get_localized_string(70190))
 
         for x, i in enumerate(episodes):
-            progreso.update(old_div(x * 100, len(episodes)), "%dx%0.2d: %s" % (i.contentSeason, i.contentEpisodeNumber, i.contentTitle))
+            progreso.update((x * 100) // len(episodes), "%dx%0.2d: %s" % (i.contentSeason, i.contentEpisodeNumber, i.contentTitle))
             write_json(i)
     finally:
         progreso.close()

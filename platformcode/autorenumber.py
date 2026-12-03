@@ -10,7 +10,6 @@ from core import jsontools, tmdb, scrapertools, filetools
 from core.item import Item
 from core.support import typo, match, dbg, Item
 from platformcode import config, platformtools, logger
-PY3 = True if sys.version_info[0] >= 3 else False
 
 # Json Var
 RENUMBER = 'TVSHOW_AUTORENUMBER'
@@ -54,14 +53,12 @@ def write(item, json):
         file.write(jsontools.dump(js))
         file.close()
 
-def b64(json, mode = 'encode'):
-    if PY3: json = bytes(json, 'ascii')
+def b64(json, mode='encode'):
     if mode == 'encode':
-        ret = base64.b64encode(json)
-        if PY3: ret = ret.decode()
-    else:
-        ret = jsontools.load(base64.b64decode(json))
-    return ret
+        if isinstance(json, str):
+            json = json.encode('ascii')
+        return base64.b64encode(json).decode()
+    return jsontools.load(base64.b64decode(json))
 
 def find_episodes(item):
     logger.debug()

@@ -29,20 +29,10 @@
 import datetime
 import sys
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    import urllib.parse as urllib                           # mantenuto per compatibilità
-    from urllib.parse import quote as url_quote
-    from concurrent import futures
-else:
-    import urllib
-    from urllib import quote as url_quote
-    from concurrent_py2 import futures
-
-from future.builtins import range
-from future.builtins import object
+import urllib.parse as urllib                           # mantenuto per compatibilità
+from urllib.parse import quote as url_quote
+from concurrent import futures
 
 import ast, copy, re, time, threading
 from collections import OrderedDict

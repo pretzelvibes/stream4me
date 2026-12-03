@@ -7,12 +7,7 @@
 # ------------------------------------------------------------
 
 import sys
-if sys.version_info[0] >= 3: PY3 = True
-else: PY3 = False
 
-from future import standard_library
-standard_library.install_aliases()
-from future.builtins import object
 
 import urllib.request, urllib.error, urllib.parse
 
@@ -404,8 +399,7 @@ class Tvdb(object):
 
         url = HOST + "/login"
         params = {"apikey": apikey}
-        if PY3: params = jsontools.dump(params).encode()
-        else: params = jsontools.dump(params)
+        params = jsontools.dump(params).encode()
 
         try:
             dict_html = requests.post(url, data=params, headers=DEFAULT_HEADERS).json()

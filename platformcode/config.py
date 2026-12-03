@@ -4,8 +4,6 @@
 # ------------------------------------------------------------
 
 import sys, os, xbmc, xbmcaddon
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 PLUGIN_NAME = "s4me"
 
@@ -283,17 +281,9 @@ def get_localized_string(code):
 
     try:
         # Unicode to utf8
-        if isinstance(dev, unicode):
-            dev = dev.encode("utf8")
-            if PY3: dev = dev.decode("utf8")
-
-        # All encodings to utf8
-        elif not PY3 and isinstance(dev, str):
-            dev = unicode(dev, "utf8", errors="replace").encode("utf8")
-
         # Bytes encodings to utf8
-        elif PY3 and isinstance(dev, bytes):
-            dev = dev.decode("utf8")
+        if isinstance(dev, bytes):
+            dev = dev.decode("utf8", errors="replace")
     except:
         pass
 

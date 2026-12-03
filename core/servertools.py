@@ -3,17 +3,10 @@
 # Server management
 # --------------------------------------------------------------------------------
 
-from __future__ import division
-from __future__ import absolute_import
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3: import urllib.parse as urlparse
-else: import urlparse
+import urllib.parse as urlparse
 
-from future.builtins import range
-from past.utils import old_div
 
 import re
 
@@ -338,7 +331,7 @@ def resolve_video_urls_for_playing(server, url, video_password="", muestra_dialo
 
                 # Show progress
                 if muestra_dialogo:
-                    progreso.update((old_div(100, len(opciones))) * opciones.index(opcion), config.get_localized_string(70180) % server_name)
+                    progreso.update((100 // len(opciones)) * opciones.index(opcion), config.get_localized_string(70180) % server_name)
 
                 # Free mode
                 if opcion == "free":
@@ -744,11 +737,7 @@ def check_list_links(itemlist, numero='', timeout=3):
     The timeout parameter indicates a waiting limit to download the page
     """
     numero = numero if numero > 4 else ((int(numero) + 1) * 5) if numero != '' else 5
-    import sys
-    if sys.version_info[0] >= 3:
-        from concurrent import futures
-    else:
-        from concurrent_py2 import futures
+    from concurrent import futures
     with futures.ThreadPoolExecutor() as executor:
         checked = []
         for it in itemlist:

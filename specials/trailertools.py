@@ -3,30 +3,17 @@
 # Search trailers from tmdb, youtube and mymovies...
 # --------------------------------------------------------------------------------
 
-from __future__ import division
 
-# from builtins import str
 import random
 import sys
 
 from channelselector import get_thumb
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 
-if PY3:
-    # from future import standard_library
-    # standard_library.install_aliases()
-    import urllib.parse as urllib  # It is very slow in PY2. In PY3 it is native
-    import urllib.parse as urlparse
-    from concurrent import futures
-else:
-    import urllib  # We use the native of PY2 which is faster
-    import urlparse
-    from concurrent_py2 import futures
-
-
+import urllib.parse as urllib
+import urllib.parse as urlparse
+from concurrent import futures
 import re
 
 from core import httptools, scrapertools, servertools
@@ -211,7 +198,7 @@ def youtube_search(item):
     patron += r'url":"([^"]+)'
     matches = scrapertools.find_multiple_matches(data, patron)
     for scrapedthumbnail, scrapedtitle, scrapedduration, scrapedurl in matches:
-        scrapedtitle = scrapedtitle if PY3 else scrapedtitle.decode('utf8').encode('utf8')
+        scrapedtitle = scrapedtitle
         if item.contextual:
             scrapedtitle = "%s" % scrapedtitle
         url = urlparse.urljoin('https://www.youtube.com/', scrapedurl)

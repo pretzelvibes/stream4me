@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3: import urllib.parse as urllib
-else: import urllib
+import urllib.parse as urllib
 
 from core import httptools
 from core import scrapertools

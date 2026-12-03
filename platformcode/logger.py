@@ -2,7 +2,6 @@
 # --------------------------------------------------------------------------------
 # Logger (kodi)
 # --------------------------------------------------------------------------------
-from __future__ import unicode_literals
 import inspect,os, xbmc, sys
 from platformcode import config
 
@@ -17,7 +16,7 @@ except:
     testMode = False
 LOG_FORMAT = '{addname}[{filename}.{function}:{line}]{sep} {message}'
 DEBUG_ENABLED = config.get_setting("debug")
-DEF_LEVEL = xbmc.LOGINFO if sys.version_info[0] >= 3 else xbmc.LOGNOTICE
+DEF_LEVEL = xbmc.LOGINFO
 
 
 def info(*args):

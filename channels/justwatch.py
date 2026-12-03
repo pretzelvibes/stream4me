@@ -14,11 +14,7 @@ from core import support, httptools, tmdb
 from core.item import Item, InfoLabels
 from platformcode import config, logger, platformtools
 
-if sys.version_info[0] >= 3:
-    from urllib.parse import urlencode
-else:
-    from urllib import urlencode
-
+from urllib.parse import urlencode
 host = support.config.get_channel_url().rstrip('/')
 API = 'https://apis.justwatch.com/graphql'
 IMAGES = 'https://images.justwatch.com'

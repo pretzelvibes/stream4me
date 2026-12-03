@@ -2,18 +2,9 @@
 
 import sys
 
-from builtins import range
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    #from future import standard_library
-    #standard_library.install_aliases()
-    import urllib.parse as urllib                               # Es muy lento en PY2.  En PY3 es nativo
-else:
-    import urllib                                               # Usamos el nativo de PY2 que es más rápido
-
+import urllib.parse as urllib
 import base64
 import struct
 import zlib
@@ -223,7 +214,5 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         output += ',' + event.attrib['effect']
         output += ',' + event.attrib['text']
         output += '\n'
-        output = output.encode('utf-8')
-        if PY3: output = output.decode("utf-8")
 
     return output

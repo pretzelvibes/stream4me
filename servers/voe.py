@@ -8,13 +8,11 @@ from core import httptools, support
 from core import scrapertools
 from platformcode import logger
 from platformcode import config
-from six.moves import urllib_parse
+from urllib import parse as urllib_parse
 import sys
 import base64
 import re
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 
 def test_video_exists(page_url):

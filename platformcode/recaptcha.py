@@ -39,19 +39,15 @@ def get_temp():
 
 class Kodi:
     def __init__(self, key, referer):
-        if sys.version_info[0] < 3:
-            self.rc = None
-            platformtools.dialog_ok('reCAPTCHA', 'Il sito sta mostrando la schermata "Non sono un robot".\nQuesta schermata tuttavia è superabile solo da kodi 19')
-        else:
-            prog = platformtools.dialog_progress('Caricamento reCAPTCHA', 'Il sito sta mostrando la schermata "Non sono un robot"')
-            filetools.rmdirtree(temp_dir)
-            self.rc = ReCaptcha(
-                api_key=key,
-                site_url=referer,
-                user_agent=httptools.get_user_agent(),
-                lang=lang
-            )
-            prog.close()
+        prog = platformtools.dialog_progress('Caricamento reCAPTCHA', 'Il sito sta mostrando la schermata "Non sono un robot"')
+        filetools.rmdirtree(temp_dir)
+        self.rc = ReCaptcha(
+            api_key=key,
+            site_url=referer,
+            user_agent=httptools.get_user_agent(),
+            lang=lang
+        )
+        prog.close()
 
     def run(self):
         if not self.rc:

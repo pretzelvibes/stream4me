@@ -8,7 +8,7 @@ from core.item import Item
 from core import filetools
 from platformcode import config, logger, platformtools
 from platformcode.logger import WebErrorException
-from six.moves import urllib
+import urllib.parse as urllib
 
 def start():
     '''

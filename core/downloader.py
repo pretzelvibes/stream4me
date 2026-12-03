@@ -17,22 +17,13 @@ metodos:
   stop(erase = False) Stop the download, with erase = True it deletes the downloaded data
 
 """
-from __future__ import division
 
 import xbmc
-from future import standard_library
 
 from core.item import Item
 
-standard_library.install_aliases()
-from builtins import range
-from builtins import object
-from past.utils import old_div
-# from builtins import str
 import sys
-PY3 = False
 VFS = True
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import urllib.request, urllib.parse, urllib.error
 
@@ -72,7 +63,7 @@ class Downloader(object):
     @property
     def remaining_time(self):
         if self.speed[0] and self._file_size:
-            t = old_div((self.size[0] - self.downloaded[0]), self.speed[0])
+            t = (self.size[0] - self.downloaded[0]) / self.speed[0]
         else:
             t = 0
 
@@ -155,13 +146,9 @@ class Downloader(object):
                     offset = self.file.tell()
                 except:
                     offset = self.file.seek(0, 1)
-                if not PY3:
-                    self.file.write(str(self._download_info))
-                    self.file.write("%0.16d" % offset)
-                else:
-                    download_info_dump = jsontools.dump(self._download_info).encode('utf-8')
-                    self.file.write(download_info_dump)
-                    self.file.write(b"%0.16d" % offset)
+                download_info_dump = jsontools.dump(self._download_info).encode('utf-8')
+                self.file.write(download_info_dump)
+                self.file.write(b"%0.16d" % offset)
 
         self.file.close()
 
@@ -178,8 +165,8 @@ class Downloader(object):
         xbmc.sleep(1000)
 
         while self.state == self.states.downloading:
-            self._average_speed = old_div((self.downloaded[0] - self._start_downloaded), (time.time() - self._start_time))
-            self._speed = old_div((self.downloaded[0] - self._start_downloaded), (time.time() - self._start_time))
+            self._average_speed = (self.downloaded[0] - self._start_downloaded) / (time.time() - self._start_time)
+            self._speed = (self.downloaded[0] - self._start_downloaded) / (time.time() - self._start_time)
             # self._speed = (self.downloaded[0] - downloaded) / (time.time()  -t)
 
             if time.time() - t > 5:
@@ -339,7 +326,7 @@ class Downloader(object):
         if value <= 0:
             return 0, 0, units[0]
         else:
-            return value, old_div(value, 1024.0 ** int(math.log(value, 1024))), units[int(math.log(value, 1024))]
+            return value, value / (1024.0 ** int(math.log(value, 1024))), units[int(math.log(value, 1024))]
 
     def __get_download_info__(self):
         # We continue with a download that contains the info at the end of the file
@@ -528,7 +515,7 @@ class Downloader(object):
                 try:
                     start = time.time()
                     buffer = connection.read(self._block_size)
-                    speed.append(old_div(len(buffer), ((time.time() - start) or 0.001)))
+                    speed.append(len(buffer) / ((time.time() - start) or 0.001))
                 except:
                     logger.info("ID: %s Error downloading data" % id)
                     self._download_info["parts"][id]["status"] = self.states.error
@@ -541,7 +528,7 @@ class Downloader(object):
                         self._buffer[id].append(buffer)
                         self._download_info["parts"][id]["current"] += len(buffer)
                         if len(speed) > 10:
-                            velocidad_minima = old_div(old_div(sum(speed), len(speed)), 3)
+                            velocidad_minima = (sum(speed) / len(speed)) / 3
                             velocidad = speed[-1]
                             vm = self.__change_units__(velocidad_minima)
                             v = self.__change_units__(velocidad)

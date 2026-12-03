@@ -3,16 +3,8 @@ import sys
 
 from platformcode import config
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    #from future import standard_library
-    #standard_library.install_aliases()
-    import urllib.parse as urllib                               # Es muy lento en PY2.  En PY3 es nativo
-else:
-    import urllib                                               # Usamos el nativo de PY2 que es más rápido
-
+import urllib.parse as urllib
 from core import httptools
 from core import scrapertools
 from platformcode import logger
@@ -57,11 +49,11 @@ def get_video_url(page_url, premium=False, user="", password="", video_password=
 
 
 def get_data(url_orig, req_post=""):
+    global excption, token
     try:
         if not excption:
             response = httptools.downloadpage(url_orig, post=req_post)
             if not response.data or "urlopen error [Errno 1]" in str(response.code):
-                global excption
                 excption = True
                 raise Exception
             return response.data
@@ -74,7 +66,6 @@ def get_data(url_orig, req_post=""):
         else:
             post["options"] = []
         from core import jsontools
-        global token
         if not token:
             data = httptools.downloadpage("http://onlinecurl.com/").data
             token = scrapertools.find_single_match(data, '<meta name="csrf-token" content="([^"]+)"')

@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 
-from builtins import map
 import xbmc, xbmcaddon, xbmcgui, re
 from threading import Timer
 from platformcode import config, logger, platformtools, launcher

@@ -3,13 +3,7 @@
 # Configuracion
 # ------------------------------------------------------------
 
-from __future__ import division
-#from builtins import str
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
-from builtins import range
-from past.utils import old_div
 
 from channelselector import get_thumb
 from core import filetools, servertools
@@ -275,7 +269,7 @@ def servers_blacklist(item):
     #     if v:  # If the server is blacklisted it cannot be in the favorites list
     #         config.set_setting("favorites_servers_list", 0, server=k)
     #         blaklisted.append(k)
-    #         progreso.update(old_div((i * 100), n), config.get_localized_string(60559) % k)
+    #         progreso.update((i * 100) // n, config.get_localized_string(60559) % k)
     #     i += 1
     # config.set_setting("black_list", blaklisted, server='servers')
 
@@ -862,14 +856,8 @@ def report_send(item, description='', fatal=False):
     import random
     import traceback
 
-    if PY3:
-        # from future import standard_library
-        # standard_library.install_aliases()
-        import urllib.parse as urlparse                         # It is very slow in PY2. In PY3 it is native
-        import urllib.parse as urllib
-    else:
-        import urllib                                           # We use the native of PY2 which is faster
-        import urlparse
+    import urllib.parse as urlparse
+    import urllib.parse as urllib
 
     try:
         requests_status = True

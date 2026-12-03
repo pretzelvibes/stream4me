@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
 import datetime, sys, ssl
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
-if PY3:
-    import urllib.parse as urlparse
-else:
-    import urlparse
-
+import urllib.parse as urlparse
 from lib.requests_toolbelt.adapters import host_header_ssl
 from lib import doh
 from platformcode import config, logger
@@ -21,18 +15,14 @@ from requests.adapters import HTTPAdapter
 
 # --- wireformat DoH support (for providers without a JSON API, e.g. LibreDNS) ---
 import base64, importlib, os, socket, struct, threading
-if PY3:
-    import http.client as httplib
-else:
-    import httplib
-
+import http.client as httplib
 _UA = 'Mozilla/5.0 (compatible; Kodi-DoH/1.0)'
 
 
 def _build_query(domain, qtype=1):
     qname = b''
     for label in domain.rstrip('.').split('.'):
-        qname += struct.pack('B', len(label)) + (label.encode('ascii') if PY3 else label)
+        qname += struct.pack('B', len(label)) + label.encode('ascii')
     qname += b'\x00'
     return (os.urandom(2) + b'\x01\x00' + struct.pack('>HHHH', 1, 0, 0, 0)
             + qname + struct.pack('>HH', qtype, 1))
@@ -73,8 +63,7 @@ def wire_query(domain, server, path='/dns-query', timeout=10):
     try:
         pkt = _build_query(domain)
         b64 = base64.urlsafe_b64encode(pkt).rstrip(b'=')
-        if PY3:
-            b64 = b64.decode('ascii')
+        b64 = b64.decode('ascii')
 
         conn = httplib.HTTPSConnection(server, timeout=timeout)
         conn.request('GET', path + '?dns=' + b64, headers=headers)

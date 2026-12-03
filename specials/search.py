@@ -3,20 +3,11 @@
 # -*- Created for Alfa-addon -*-
 # -*- By the Alfa Develop Group -*-
 
-from __future__ import division
-from builtins import range
-from past.utils import old_div
-#from builtins import str
 import sys
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 import os, json, time, inspect, channelselector
 
-if PY3:
-    from concurrent import futures
-else:
-    from concurrent_py2 import futures
+from concurrent import futures
 from core.item import Item
 from core import tmdb, scrapertools, channeltools, filetools, jsontools, servertools
 from channelselector import get_thumb
@@ -246,7 +237,7 @@ def channel_search(item):
                 cnt += 1
                 searching_titles.remove(searching_titles[searching.index(channel)])
                 searching.remove(channel)
-                progress.update(old_div(((total_search_actions - len(search_action_list)) * 100), total_search_actions), config.get_localized_string(70744) % str(len(channel_list) - cnt) + '\n' + ', '.join(searching_titles))
+                progress.update(((total_search_actions - len(search_action_list)) * 100) // total_search_actions, config.get_localized_string(70744) % str(len(channel_list) - cnt) + '\n' + ', '.join(searching_titles))
 
     progress.close()
 
@@ -259,7 +250,7 @@ def channel_search(item):
         ch_name = channel_titles[channel_list.index(key)]
         grouped = list()
         cnt += 1
-        progress.update(old_div((cnt * 100), len(ch_list)), config.get_localized_string(60295))
+        progress.update((cnt * 100) // len(ch_list), config.get_localized_string(60295))
 
         for it in value:
             if it.channel == item.channel:
@@ -310,7 +301,7 @@ def channel_search(item):
                 if res.result():
                     completed += 1
                     valid_servers.extend(res.result())
-                    progress.update(old_div(completed * 100, len(valid)))
+                    progress.update((completed * 100) // len(valid))
         valid = valid_servers
         progress.close()
 

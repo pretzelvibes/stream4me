@@ -8,8 +8,6 @@ from core.support import match
 import sys
 from lib import js2py
 
-PY3 = False
-if sys.version_info[0] >= 3: PY3 = True; unicode = str; unichr = chr; long = int
 
 
 def test_video_exists(page_url):

@@ -3,7 +3,6 @@
 # channeltools - Tools for working with channels
 # ------------------------------------------------------------
 
-from __future__ import absolute_import
 
 from core import jsontools
 from platformcode import config, logger

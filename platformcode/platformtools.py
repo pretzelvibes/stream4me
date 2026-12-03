@@ -7,18 +7,9 @@
 # ------------------------------------------------------------
 
 import sys
-if sys.version_info[0] >= 3:
-    PY3 = True
-    import urllib.parse as urllib
-    from concurrent import futures
-else:
-    PY3 = False
-    import urllib
-    from concurrent_py2 import futures
-
-
+import urllib.parse as urllib
+from concurrent import futures
 import os, xbmc, xbmcgui, xbmcplugin
-from past.utils import old_div
 from channelselector import get_thumb
 from core import scrapertools
 from core.item import Item
@@ -55,7 +46,7 @@ def dialog_notification(heading, message, icon=3, time=5000, sound=True):
 def dialog_yesno(heading, message, nolabel=config.get_localized_string(70170), yeslabel=config.get_localized_string(30022), autoclose=0, customlabel=None):
     dialog = xbmcgui.Dialog()
     # customlabel only work on kodi 19
-    if PY3 and customlabel:
+    if customlabel:
         return dialog.yesnocustom(heading, message, customlabel=customlabel, nolabel=nolabel, yeslabel=yeslabel, autoclose=autoclose)
     else:
         return dialog.yesno(heading, message, nolabel=nolabel, yeslabel=yeslabel, autoclose=autoclose)
@@ -172,7 +163,7 @@ def dialog_register(heading, user=False, email=False, password=False, user_defau
             if height < 250: height = 250
             self.getControl(10000).setHeight(height)
             self.getControl(10001).setHeight(height)
-            self.getControl(10000).setPosition(255, old_div(720 - height, 2))
+            self.getControl(10000).setPosition(255, (720 - height) // 2)
             self.setFocusId(30000)
 
         def onClick(self, control):
@@ -1125,7 +1116,7 @@ def play_video(item, strm=False, force_direct=False, autoplay=False):
         if mpd or item.manifest =='mpd':
             if not install_inputstream():
                 return
-            xlistitem.setProperty('inputstream' if PY3 else 'inputstreamaddon', 'inputstream.adaptive')
+            xlistitem.setProperty('inputstream', 'inputstream.adaptive')
             xlistitem.setProperty('inputstream.adaptive.manifest_type', 'mpd')
             if item.drm and item.license:
                 if item.drm == 'org.w3.clearkey':
@@ -1150,7 +1141,7 @@ def play_video(item, strm=False, force_direct=False, autoplay=False):
         elif hls or item.manifest == 'hls':# or (mediaurl.split('|')[0].endswith('m3u8') and mediaurl.startswith('http')):
             if not install_inputstream():
                 return
-            xlistitem.setProperty('inputstream' if PY3 else 'inputstreamaddon', 'inputstream.adaptive')
+            xlistitem.setProperty('inputstream', 'inputstream.adaptive')
             xlistitem.setProperty('inputstream.adaptive.manifest_type', 'hls')
             xlistitem.setMimeType('application/x-mpegURL')
             if config.get_platform(True)['num_version'] >= 22:
@@ -1300,7 +1291,7 @@ def handle_wait(time_to_wait, title, text):
     espera = dialog_progress(' ' + title, "")
 
     secs = 0
-    increment = int(old_div(100, time_to_wait))
+    increment = 100 // time_to_wait
 
     cancelled = False
     while secs < time_to_wait:
