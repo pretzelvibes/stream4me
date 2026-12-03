@@ -616,6 +616,22 @@ def _event_end(entry):
     return 0
 
 
+def _event_time_text(event):
+    """Orario dell'evento nel fuso orario del dispositivo.
+
+    I provider espongono l'epoch UTC in start_time/timestamp: convertirlo
+    nell'ora locale evita di mostrare l'orario ET del sito. Se l'epoch non e'
+    disponibile si ricade sul testo originale (es. "LIVE").
+    """
+    start = event.get('start_time') or 0
+    if start:
+        try:
+            return datetime.datetime.fromtimestamp(start).strftime('%d/%m %H:%M')
+        except (ValueError, OSError, OverflowError):
+            pass
+    return str(event.get('time_et') or '').strip()
+
+
 def _extra_events():
     """Eventi live aggregati per evento, con tutte le sorgenti dei gruppi."""
     now = time.time()
@@ -1592,8 +1608,9 @@ def _event_items(item, events, wanted, by_start=False):
             details.append(event['league'])
         if event.get('category'):
             details.append(event['category'].title())
-        if event.get('time_et'):
-            details.append(event['time_et'])
+        time_text = _event_time_text(event)
+        if time_text:
+            details.append(time_text)
         details.append('%d sorgenti' % len(event['sources']))
 
         sources = event.get('sources') or []
