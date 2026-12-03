@@ -8,7 +8,6 @@
 
 import sys
 import urllib.parse as urllib
-from concurrent import futures
 import os, xbmc, xbmcgui, xbmcplugin
 from channelselector import get_thumb
 from core import scrapertools
@@ -27,6 +26,20 @@ addon_icon = os.path.join( addon.getAddonInfo( "path" ),'resources', 'media', "l
 xbmc_player = xbmc.Player()
 
 play_canceled = False
+
+# Static mapping used by set_infolabels(); kept at module level so it is not
+# rebuilt for every ListItem.
+INFO_LABELS_MAP = {'aired': 'aired', 'album': 'album', 'artist': 'artist', 'cast': 'cast', 'castandrole': 'castandrole',
+                   'tmdb_id': 'code', 'code': 'code', 'country': 'country', 'credits': 'credits', 'release_date': 'dateadded',
+                   'dateadded': 'dateadded', 'dbid': 'dbid', 'director': 'director', 'duration': 'duration', 'episode': 'episode',
+                   'episode_plot': 'episodeguide', 'episode_title': 'title', 'episode_vote_average': 'rating', 'episode_vote_count': 'votes',
+                   'genre': 'genre', 'imdb_id': 'imdbnumber', 'imdbnumber': 'imdbnumber', 'last_air_date': 'lastplayed', 'mediatype': 'mediatype',
+                   'mpaa': 'mpaa', 'originaltitle': 'originaltitle', 'overlay': 'overlay', 'poster_path': 'path', 'playcount': 'playcount',
+                   'plot': 'plot', 'plotoutline': 'plotoutline', 'premiered': 'premiered', 'rating': 'rating', 'season': 'season', 'set': 'set',
+                   'setid': 'setid', 'setoverview': 'setoverview', 'showlink': 'showlink', 'sortepisode': 'sortepisode', 'sortseason': 'sortseason',
+                   'sorttitle': 'sorttitle', 'status': 'status', 'studio': 'studio', 'tag': 'tag', 'tagline': 'tagline', 'title': 'title',
+                   'top250': 'top250', 'tracknumber': 'tracknumber', 'trailer': 'trailer', 'tvshowtitle': 'tvshowtitle', 'userrating': 'userrating',
+                   'votes': 'votes', 'writer': 'writer', 'year': 'year'}
 
 
 def dialog_ok(heading, message):
@@ -310,11 +323,11 @@ def render_items(itemlist, parent_item):
         return
 
     logger.debug('START renderItems')
-    thumb_type = config.get_setting('video_thumbnail_type')
     from platformcode import shortcuts
     _handle = int(sys.argv[1])
     default_fanart = config.get_fanart()
     def_context_commands = shortcuts.context()
+    player_mode = config.get_setting("player_mode")
 
     # if there's no item, add "no elements" item
     if not len(itemlist):
@@ -351,16 +364,21 @@ def render_items(itemlist, parent_item):
 
         listitem = xbmcgui.ListItem(title)
         art = {'icon': icon_image, 'thumb': item.thumbnail, 'poster': item.thumbnail, 'fanart': item.fanart if item.fanart else default_fanart}
-        if item.infoLabels.get('landscape'): art['landscape'] = item.infoLabels['landscape']
-        if item.infoLabels.get('clearlogo'): art['clearlogo'] = item.infoLabels['clearlogo']
-        if item.infoLabels.get('clearart'): art['clearart'] = item.infoLabels['clearart']
-        if item.infoLabels.get('banner'): art['banner'] = item.infoLabels['banner']
-        if item.infoLabels.get('disc'): art['disc'] = item.infoLabels['disc']
-        listitem.setProperty('ResumeTime', str(get_played_time(item)))
+        infoLabels = item.infoLabels
+        if infoLabels.get('landscape'): art['landscape'] = infoLabels['landscape']
+        if infoLabels.get('clearlogo'): art['clearlogo'] = infoLabels['clearlogo']
+        if infoLabels.get('clearart'): art['clearart'] = infoLabels['clearart']
+        if infoLabels.get('banner'): art['banner'] = infoLabels['banner']
+        if infoLabels.get('disc'): art['disc'] = infoLabels['disc']
 
         listitem.setArt(art)
 
-        if config.get_setting("player_mode") == 1 and item.action == "play" and not item.nfo:
+        # Avoid a SQLite lookup and a Kodi property call when there is nothing to resume
+        played_time = get_played_time(item) if infoLabels.get('tmdb_id') else 0
+        if played_time:
+            listitem.setProperty('ResumeTime', str(played_time))
+
+        if player_mode == 1 and item.action == "play" and not item.nfo:
             listitem.setProperty('IsPlayable', 'true')
 
         if item.infoLabels.get('castandrole'):
@@ -379,21 +397,14 @@ def render_items(itemlist, parent_item):
             context_commands = def_context_commands + set_context_commands(item, item_url, parent_item)
         else:
             context_commands = def_context_commands
-        listitem.addContextMenuItems(context_commands)
+        if context_commands:
+            listitem.addContextMenuItems(context_commands)
         return item, item_url, listitem
 
-    # For Debug
-    # from core.support import dbg;dbg()
-    # r_list = [setItem(i, item, parent_item) for i, item in enumerate(itemlist)]
-
-    r_list = []
-
-    with futures.ThreadPoolExecutor() as executor:
-        searchList = [executor.submit(setItem, i, item, parent_item) for i, item in enumerate(itemlist)]
-        for res in futures.as_completed(searchList):
-            r_list.append(res.result())
-    r_list.sort(key=lambda it: it[0].itemlistPosition)
-
+    # Building ListItems performs no network I/O, so a thread pool only adds
+    # thread creation/synchronisation overhead on low-end devices. Build
+    # sequentially in the original order.
+    r_list = [setItem(i, item, parent_item) for i, item in enumerate(itemlist)]
 
     for item, item_url, listitem in r_list:
         dirItems.append(('{}?{}'.format(sys.argv[0], item_url), listitem, item.folder, len(r_list)))
@@ -530,62 +541,71 @@ def get_view_mode(item, parent_item):
     return None, None
 
 
+_view_db_path = None
+
+
+def _get_view_db_path():
+    """Locate Kodi's ViewModes database, caching the result for this process."""
+    global _view_db_path
+    if _view_db_path:
+        return _view_db_path
+
+    from core import filetools
+
+    base = xbmc.translatePath("special://userdata/Database")
+    file_db = ""
+
+    # We look for the archive of the video database according to the version of kodi
+    view_db = config.get_platform(True)['view_db']
+    if view_db:
+        file_db = filetools.join(base, view_db)
+
+    # alternative method to locate the database
+    if not file_db or not filetools.exists(file_db):
+        file_db = ""
+        try:
+            for f in filetools.listdir(base):
+                if f.lower().startswith('viewmodes') and f.lower().endswith('.db'):
+                    path_f = filetools.join(base, f)
+                    if filetools.isfile(path_f):
+                        file_db = path_f
+                        break
+        except:
+            pass
+
+    if file_db:
+        _view_db_path = file_db
+    return file_db
+
+
 def set_view_mode(url, mode):
     import re
     find = re.findall('(%\d\w)', url, flags=re.DOTALL)
     for f in find:
         url = url.replace(f, f.lower())
 
-    def get_connection():
-        from core import filetools
-
-        file_db = ""
-
-        # We look for the archive of the video database according to the version of kodi
-        view_db = config.get_platform(True)['view_db']
-        if view_db:
-            file_db = filetools.join(xbmc.translatePath("special://userdata/Database"), view_db)
-
-        # alternative method to locate the database
-        if not file_db or not filetools.exists(file_db):
-            file_db = ""
-            for f in filetools.listdir(xbmc.translatePath("special://userdata/Database")):
-                path_f = filetools.join(xbmc.translatePath("special://userdata/Database"), f)
-
-                if filetools.isfile(path_f) and f.lower().startswith('viewmodes') and f.lower().endswith('.db'):
-                    file_db = path_f
-                    break
-        try:
-            import sqlite3
-            return sqlite3.connect(file_db)
-        except:
-            return None
-
-    def execute_sql(conn, sql):
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        conn.commit()
-
-        return cursor.fetchall()
-
-    conn = get_connection()
-    if conn:
+    file_db = _get_view_db_path()
+    conn = None
+    try:
+        import sqlite3
+        conn = sqlite3.connect(file_db)
         skin_name = config.get_skin()
-        try:
-            sql = 'select idView from view where (path="{}{}" and skin="{}")'.format(sys.argv[0], url, skin_name)
-            records = execute_sql(conn, sql)
-            if records:
-                # from core.support import dbg;dbg()
-                sql = 'update view set viewMode={} where idView={}'.format(mode, records[0][0])
-                records = execute_sql(conn, sql)
-            else:
-                # from core.support import dbg;dbg()
-                sql = 'INSERT INTO view (window, path, viewMode, sortMethod, sortOrder, sortAttributes, skin) VALUES ' \
-                    '(10025, "{}{}", {}, 0, 1, 0, "{}")'.format(sys.argv[0], url, mode, skin_name)
-                records = execute_sql(conn, sql)
-        except:
-            pass
-        conn.close()
+        path = sys.argv[0] + url
+        cursor = conn.cursor()
+        cursor.execute('select idView from view where path=? and skin=?', (path, skin_name))
+        records = cursor.fetchone()
+        if records:
+            cursor.execute('update view set viewMode=? where idView=?', (mode, records[0]))
+        else:
+            cursor.execute('INSERT INTO view (window, path, viewMode, sortMethod, sortOrder, sortAttributes, skin) '
+                           'VALUES (?, ?, ?, ?, ?, ?, ?)', (10025, path, mode, 0, 1, 0, skin_name))
+        # A single commit for the whole operation instead of one per statement.
+        conn.commit()
+    except:
+        pass
+    finally:
+        if conn:
+            conn.close()
 
 
 def set_infolabels(listitem, item, player=False):
@@ -600,21 +620,12 @@ def set_infolabels(listitem, item, player=False):
     @type item: item
     """
 
-    infoLabels_dict = {'aired': 'aired', 'album': 'album', 'artist': 'artist', 'cast': 'cast', 'castandrole': 'castandrole',
-                       'tmdb_id': 'code', 'code': 'code', 'country': 'country', 'credits': 'credits', 'release_date': 'dateadded',
-                       'dateadded': 'dateadded', 'dbid': 'dbid', 'director': 'director', 'duration': 'duration', 'episode': 'episode',
-                       'episode_plot': 'episodeguide', 'episode_title': 'title', 'episode_vote_average': 'rating', 'episode_vote_count': 'votes',
-                       'genre': 'genre', 'imdb_id': 'imdbnumber', 'imdbnumber': 'imdbnumber', 'last_air_date': 'lastplayed', 'mediatype': 'mediatype',
-                       'mpaa': 'mpaa', 'originaltitle': 'originaltitle', 'overlay': 'overlay', 'poster_path': 'path', 'playcount': 'playcount',
-                       'plot': 'plot', 'plotoutline': 'plotoutline', 'premiered': 'premiered', 'rating': 'rating', 'season': 'season', 'set': 'set',
-                       'setid': 'setid', 'setoverview': 'setoverview', 'showlink': 'showlink', 'sortepisode': 'sortepisode', 'sortseason': 'sortseason',
-                       'sorttitle': 'sorttitle', 'status': 'status', 'studio': 'studio', 'tag': 'tag', 'tagline': 'tagline', 'title': 'title',
-                       'top250': 'top250', 'tracknumber': 'tracknumber', 'trailer': 'trailer', 'tvshowtitle': 'tvshowtitle', 'userrating': 'userrating',
-                       'votes': 'votes', 'writer': 'writer', 'year': 'year'}
     # if item.infoLabels:
     try:
-        infoLabels_kodi = {infoLabels_dict[label_tag]: label_value for label_tag, label_value in list(item.infoLabels.items()) if label_tag in infoLabels_dict}
-        listitem.setInfo("video", infoLabels_kodi)
+        infoLabels_kodi = {INFO_LABELS_MAP[label_tag]: label_value for label_tag, label_value in item.infoLabels.items()
+                           if label_tag in INFO_LABELS_MAP}
+        if infoLabels_kodi:
+            listitem.setInfo("video", infoLabels_kodi)
     except:
         listitem.setInfo("video", item.infoLabels)
 

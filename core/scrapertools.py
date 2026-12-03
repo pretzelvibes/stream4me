@@ -10,8 +10,46 @@ import time
 import urllib.parse as urlparse
 
 # from core import httptools
-from core.entities import html5
 from platformcode import logger
+
+# Loaded lazily: core.entities is a ~2200-line dictionary and many code paths
+# never need it.
+html5 = None
+
+# Regexes compiled once at import instead of on every call.
+_RE_HTML_COMMENT = re.compile("<!--.*?-->", re.DOTALL)
+_RE_HTML_COMMENT2 = re.compile("<!--[^-]+-->", re.DOTALL)
+_RE_BR = re.compile("<br[^>]*>", re.DOTALL)
+_RE_SCRIPT = re.compile("<script.*?</script>", re.DOTALL)
+_RE_OPTION = re.compile("<option[^>]*>", re.DOTALL)
+_RE_BUTTON = re.compile("<button[^>]*>", re.DOTALL)
+_RE_I = re.compile("<i[^>]*>", re.DOTALL)
+_RE_TABLE = re.compile("<table[^>]*>", re.DOTALL)
+_RE_TD = re.compile("<td[^>]*>", re.DOTALL)
+_RE_DIV = re.compile("<div[^>]*>", re.DOTALL)
+_RE_DD = re.compile("<dd[^>]*>", re.DOTALL)
+_RE_B = re.compile("<b[^>]*>", re.DOTALL)
+_RE_FONT = re.compile("<font[^>]*>", re.DOTALL)
+_RE_STRONG = re.compile("<strong[^>]*>", re.DOTALL)
+_RE_SMALL = re.compile("<small[^>]*>", re.DOTALL)
+_RE_SPAN = re.compile("<span[^>]*>", re.DOTALL)
+_RE_A = re.compile("<a[^>]*>", re.DOTALL)
+_RE_P = re.compile("<p[^>]*>", re.DOTALL)
+_RE_UL = re.compile("<ul[^>]*>", re.DOTALL)
+_RE_H1 = re.compile("<h1[^>]*>", re.DOTALL)
+_RE_H2 = re.compile("<h2[^>]*>", re.DOTALL)
+_RE_H3 = re.compile("<h3[^>]*>", re.DOTALL)
+_RE_H4 = re.compile("<h4[^>]*>", re.DOTALL)
+_RE_IMG = re.compile("<img[^>]*>", re.DOTALL)
+_RE_OBJECT = re.compile("<object[^>]*>", re.DOTALL)
+_RE_PARAM = re.compile("<param[^>]*>", re.DOTALL)
+_RE_EMBED = re.compile("<embed[^>]*>", re.DOTALL)
+_RE_TITLE = re.compile("<title[^>]*>", re.DOTALL)
+_RE_LINK = re.compile("<link[^>]*>", re.DOTALL)
+_RE_ENTITY = re.compile(r"&(#?)(\d{1,5}|\w{1,8})(;?)")
+_RE_WHITESPACE = re.compile(r"\s+", re.DOTALL)
+_RE_SPACE = re.compile(r"\s", re.DOTALL)
+_RE_HYPHENS = re.compile(r"\-+", re.DOTALL)
 
 
 # def get_header_from_response(url, header_to_get="", post=None, headers=None):
@@ -65,7 +103,9 @@ def find_multiple_matches_groups(text, pattern, flags):
 
 # Convert html codes "&ntilde;" and replace it with "ñ" unicode utf-8 character
 def decodeHtmlentities(data):
-    entity_re = re.compile(r"&(#?)(\d{1,5}|\w{1,8})(;?)")
+    global html5
+    if html5 is None:
+        from core.entities import html5
 
     def substitute_entity(match):
         ent = match.group(2) + match.group(3)
@@ -87,7 +127,7 @@ def decodeHtmlentities(data):
             else:
                 return match.group()
 
-    return entity_re.subn(substitute_entity, data)[0]
+    return _RE_ENTITY.subn(substitute_entity, data)[0]
 
 
 def unescape(text):
@@ -133,7 +173,7 @@ def unescape(text):
 
 
 def htmlclean(cadena):
-    cadena = re.compile("<!--.*?-->", re.DOTALL).sub("", cadena)
+    cadena = _RE_HTML_COMMENT.sub("", cadena)
 
     cadena = cadena.replace("<center>", "")
     cadena = cadena.replace("</center>", "")
@@ -154,83 +194,83 @@ def htmlclean(cadena):
     cadena = cadena.replace("<Br />", " ")
     cadena = cadena.replace("<BR />", " ")
     cadena = cadena.replace("<Br>", " ")
-    cadena = re.compile("<br[^>]*>", re.DOTALL).sub(" ", cadena)
+    cadena = _RE_BR.sub(" ", cadena)
 
-    cadena = re.compile("<script.*?</script>", re.DOTALL).sub("", cadena)
+    cadena = _RE_SCRIPT.sub("", cadena)
 
-    cadena = re.compile("<option[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_OPTION.sub("", cadena)
     cadena = cadena.replace("</option>", "")
 
-    cadena = re.compile("<button[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_BUTTON.sub("", cadena)
     cadena = cadena.replace("</button>", "")
 
-    cadena = re.compile("<i[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_I.sub("", cadena)
     cadena = cadena.replace("</iframe>", "")
     cadena = cadena.replace("</i>", "")
 
-    cadena = re.compile("<table[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_TABLE.sub("", cadena)
     cadena = cadena.replace("</table>", "")
 
-    cadena = re.compile("<td[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_TD.sub("", cadena)
     cadena = cadena.replace("</td>", "")
 
-    cadena = re.compile("<div[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_DIV.sub("", cadena)
     cadena = cadena.replace("</div>", "")
 
-    cadena = re.compile("<dd[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_DD.sub("", cadena)
     cadena = cadena.replace("</dd>", "")
 
-    cadena = re.compile("<b[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_B.sub("", cadena)
     cadena = cadena.replace("</b>", "")
 
-    cadena = re.compile("<font[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_FONT.sub("", cadena)
     cadena = cadena.replace("</font>", "")
 
-    cadena = re.compile("<strong[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_STRONG.sub("", cadena)
     cadena = cadena.replace("</strong>", "")
 
-    cadena = re.compile("<small[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_SMALL.sub("", cadena)
     cadena = cadena.replace("</small>", "")
 
-    cadena = re.compile("<span[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_SPAN.sub("", cadena)
     cadena = cadena.replace("</span>", "")
 
-    cadena = re.compile("<a[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_A.sub("", cadena)
     cadena = cadena.replace("</a>", "")
 
-    cadena = re.compile("<p[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_P.sub("", cadena)
     cadena = cadena.replace("</p>", "")
 
-    cadena = re.compile("<ul[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_UL.sub("", cadena)
     cadena = cadena.replace("</ul>", "")
 
-    cadena = re.compile("<h1[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_H1.sub("", cadena)
     cadena = cadena.replace("</h1>", "")
 
-    cadena = re.compile("<h2[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_H2.sub("", cadena)
     cadena = cadena.replace("</h2>", "")
 
-    cadena = re.compile("<h3[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_H3.sub("", cadena)
     cadena = cadena.replace("</h3>", "")
 
-    cadena = re.compile("<h4[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_H4.sub("", cadena)
     cadena = cadena.replace("</h4>", "")
 
-    cadena = re.compile("<!--[^-]+-->", re.DOTALL).sub("", cadena)
+    cadena = _RE_HTML_COMMENT2.sub("", cadena)
 
-    cadena = re.compile("<img[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_IMG.sub("", cadena)
 
-    cadena = re.compile("<object[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_OBJECT.sub("", cadena)
     cadena = cadena.replace("</object>", "")
-    cadena = re.compile("<param[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_PARAM.sub("", cadena)
     cadena = cadena.replace("</param>", "")
-    cadena = re.compile("<embed[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_EMBED.sub("", cadena)
     cadena = cadena.replace("</embed>", "")
 
-    cadena = re.compile("<title[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_TITLE.sub("", cadena)
     cadena = cadena.replace("</title>", "")
 
-    cadena = re.compile("<link[^>]*>", re.DOTALL).sub("", cadena)
+    cadena = _RE_LINK.sub("", cadena)
 
     cadena = cadena.replace("\t", "")
     # cadena = entityunescape(cadena)
@@ -276,13 +316,13 @@ def slugify(title):
     title = ''.join(c for c in title if c in validchars)
 
     # Replace duplicate blanks and line breaks
-    title = re.compile(r"\s+", re.DOTALL).sub(" ", title)
+    title = _RE_WHITESPACE.sub(" ", title)
 
     # Replace blanks with hyphens
-    title = re.compile(r"\s", re.DOTALL).sub("-", title.strip())
+    title = _RE_SPACE.sub("-", title.strip())
 
     # Replace duplicate blanks and line breaks
-    title = re.compile(r"\-+", re.DOTALL).sub("-", title)
+    title = _RE_HYPHENS.sub("-", title)
 
     # Fix special cases
     if title.startswith("-"):

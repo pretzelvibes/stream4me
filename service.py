@@ -356,6 +356,10 @@ class AddonMonitor(xbmc.Monitor):
 
     def onSettingsChanged(self):
         logger.debug('settings changed')
+        config.clear_settings_cache()
+        from core import channeltools, servertools
+        channeltools.clear_channel_settings_cache()
+        servertools.clear_server_settings_cache()
         settings_post = config.get_all_settings_addon()
         # sometimes kodi randomly return default settings (rare but happens), this if try to workaround this
         if settings_post and settings_post.get('show_once', True):

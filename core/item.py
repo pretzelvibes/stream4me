@@ -338,7 +338,9 @@ class Item(object):
 
         Use: url = item.tourl()
         """
-        dump = json.dump(self.__dict__).encode("utf8")
+        # Compact JSON (no indentation/sorting) keeps generated URLs short and
+        # much cheaper to build; Item.fromurl() decodes it transparently.
+        dump = json.dump(self.__dict__, separators=(',', ':'), ensure_ascii=False).encode("utf8")
         # if empty dict
         if not dump:
             # set a str to avoid b64encode fails
@@ -462,8 +464,14 @@ class Item(object):
         else:
             value = self.__dict__
 
-        if isinstance(value, bytes):
+        if isinstance(value, str):
+            return value
+
+        elif isinstance(value, bytes):
             return value.decode("utf8")
+
+        elif value is None or isinstance(value, (int, float, bool)):
+            return value
 
         elif isinstance(value, list):
             for x, key in enumerate(value):

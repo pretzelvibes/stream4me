@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # -----------------------------------------------------------
 # support functions that are needed by many channels, to no repeat the same code
-import base64, inspect, os, re, sys
+import base64, os, re, sys
 
 from concurrent import futures
 from urllib.request import Request, urlopen
@@ -510,9 +510,16 @@ def scrape(func):
     def wrapper(*args):
         itemlist = []
 
+        # sys._getframe is dramatically cheaper than inspect.stack()/currentframe(),
+        # which used to be called several times for every scrape.
+        caller_name = sys._getframe(1).f_code.co_name
+        try:
+            caller2_name = sys._getframe(2).f_code.co_name
+        except ValueError:
+            caller2_name = None
+
         args = func(*args)
         function = func.__name__ if not 'actLike' in args else args['actLike']
-        # info('STACK= ',inspect.stack()[1][3])
         item = args['item']
 
         action = args.get('action', 'episodios' if item.contentType == 'tvshow' and function != 'episodios' else 'findvideos')
@@ -537,7 +544,7 @@ def scrape(func):
         debug = args.get('debug', False)
         debugBlock = args.get('debugBlock', False)
         disabletmdb = args.get('disabletmdb', False)
-        if 'pagination' in args and inspect.currentframe().f_back.f_code.co_name not in ['add_tvshow', 'get_episodes', 'update', 'find_episodes']: pagination = args['pagination'] if args['pagination'] else 20
+        if 'pagination' in args and caller_name not in ['add_tvshow', 'get_episodes', 'update', 'find_episodes']: pagination = args['pagination'] if args['pagination'] else 20
         else: pagination = ''
         lang = args.get('deflang', '')
         sceneTitle = args.get('sceneTitle')
@@ -623,7 +630,7 @@ def scrape(func):
             itemlist = [i for i in itemlist if i.action not in ['add_pelicula_to_library', 'add_serie_to_library']]
         logger.debug(item.channel + ' scraping time ' + ':', time()-scrapingTime)
 
-        if anime and inspect.currentframe().f_back.f_code.co_name not in ['find_episodes']:
+        if anime and caller_name not in ['find_episodes']:
             from platformcode import autorenumber
             if function == 'episodios': autorenumber.start(itemlist, item)
             else: autorenumber.start(itemlist)
@@ -635,7 +642,7 @@ def scrape(func):
             tmdb.set_infoLabels_itemlist(itemlist, seekTmdb=True)
 
         if not group and not args.get('groupExplode') and ((pagination and len(matches) <= pag * pagination) or not pagination):  # next page with pagination
-            if (patronNext or nextPageUrl) and inspect.currentframe().f_back.f_code.co_name not in ['newest'] and len(inspect.stack(0)) > 2 and inspect.stack(0)[2][3] not in ['get_channel_results']:
+            if (patronNext or nextPageUrl) and caller_name not in ['newest'] and caller2_name is not None and caller2_name not in ['get_channel_results']:
                 nextPage(itemlist, item, data, patronNext, function, nextPageUrl)
 
         # for it in itemlist:
@@ -648,7 +655,7 @@ def scrape(func):
 
         # next page for pagination
         if pagination and len(matches) > pag * pagination and not search:
-            if inspect.currentframe().f_back.f_code.co_name not in ['newest','get_newest']:
+            if caller_name not in ['newest','get_newest']:
                 itemlist.append(
                     Item(channel=item.channel,
                          action = item.action,
@@ -662,7 +669,7 @@ def scrape(func):
                          thumbnail=thumb(),
                          prevthumb=item.prevthumb if item.prevthumb else item.thumbnail))
 
-        if inspect.currentframe().f_back.f_code.co_name not in ['find_episodes']:
+        if caller_name not in ['find_episodes']:
             if addVideolibrary and (item.infoLabels["title"] or item.fulltitle):
                 # item.fulltitle = item.infoLabels["title"]
                 videolibrary(itemlist, item, function=function)
@@ -1183,13 +1190,12 @@ def videolibrary(itemlist, item, typography='', function_level=1, function=''):
         extra = 'episodios'
         contentType = 'tvshow'
 
-    function = function if function else inspect.stack(0)[function_level][3]
+    function = function if function else _caller_name(function_level)
     # go up until find findvideos/episodios
     while function not in ['findvideos', 'episodios']:
         function_level += 1
-        try:
-            function = inspect.stack(0)[function_level][3]
-        except:
+        function = _caller_name(function_level)
+        if not function:
             break
 
     if not typography: typography = 'color std bold'
@@ -1224,7 +1230,7 @@ def nextPage(itemlist, item, data='', patron='', function_or_level=1, next_page=
     # Function_level is useful if the function is called by another function.
     # If the call is direct, leave it blank
     logger.debug()
-    action = inspect.stack(0)[function_or_level][3] if type(function_or_level) == int else function_or_level
+    action = _caller_name(function_or_level) if type(function_or_level) == int else function_or_level
 
     if not data and not patron and not next_page:
         itemlist.append(
@@ -1259,7 +1265,7 @@ def pagination(itemlist, item, page, perpage, function_level=1):
     if len(itemlist) >= page * perpage:
         itemlist.append(
             Item(channel=item.channel,
-                 action=inspect.stack(0)[function_level][3],
+                 action=_caller_name(function_level),
                  contentType=item.contentType,
                  title=typo(config.get_localized_string(30992), 'color std bold'),
                  url=item.url,
@@ -1510,13 +1516,16 @@ def thumb(item_itemlist_string=None, genre=False, live=False):
 
     if live:
         def liveThumb(item):
-            thumb = 'https://raw.githubusercontent.com/Stream4me/media/master/live/{}.png'.format(item.fulltitle.lower().replace(' ','_'))
-            if filetools.exists(thumb):
-                item.thumbnail = thumb
+            thumb_url = 'https://raw.githubusercontent.com/Stream4me/media/master/live/{}.png'.format(item.fulltitle.lower().replace(' ','_'))
+            if filetools.exists(thumb_url):
+                item.thumbnail = thumb_url
         if type(item_itemlist_string) == list:
-            with futures.ThreadPoolExecutor() as executor: [executor.submit(liveThumb, it) for it in item_itemlist_string]
+            # Sequential: spawning a thread per item costs more than the check
+            # itself on low-end devices.
+            for it in item_itemlist_string:
+                liveThumb(it)
         else:
-            item_itemlist_string.thumbnail = liveThumb(item_itemlist_string)
+            liveThumb(item_itemlist_string)
         return item_itemlist_string
 
     icon_dict = {'movie':['film', 'movie', 'saghe'],
@@ -1580,25 +1589,29 @@ def thumb(item_itemlist_string=None, genre=False, live=False):
                     '_tvshow':['serie','tv', 'fiction']}
 
     def autoselect_thumb(item, genre):
-        searched = re.split(r'\:|\.|\{|\}|\[|\]|\(|\)|/| ', item.title.lower())
+        # A set makes the many membership tests below O(1) instead of O(n).
+        searched = set(re.split(r'\:|\.|\{|\}|\[|\]|\(|\)|/| ', item.title.lower()))
         # logger.debug('SPLIT',searched)
         if genre == False:
-            for thumb, titles in icon_dict.items():
-                if any(word in searched for word in search):
-                    thumb = 'search'
-                    for suffix, titles in search_suffix.items():
-                        if any(word in searched for word in titles ):
-                            thumb = thumb + suffix
-                    item.thumbnail = get_thumb(thumb + '.png')
-                elif any(word in searched for word in titles ):
-                    if thumb == 'movie' or thumb == 'tvshow':
-                        for suffix, titles in suffix_dict.items():
-                            if any(word in searched for word in titles ):
-                                thumb = thumb + suffix
-                        item.thumbnail = get_thumb(thumb + '.png')
-                    else: item.thumbnail = get_thumb(thumb + '.png')
-                else:
-                    thumb = item.thumbnail
+            # The search check does not depend on the current category, so it
+            # is evaluated once instead of once per dictionary entry.
+            if any(word in searched for word in search):
+                thumb = 'search'
+                for suffix, titles in search_suffix.items():
+                    if any(word in searched for word in titles ):
+                        thumb = thumb + suffix
+                item.thumbnail = get_thumb(thumb + '.png')
+            else:
+                for thumb, titles in icon_dict.items():
+                    if any(word in searched for word in titles ):
+                        if thumb == 'movie' or thumb == 'tvshow':
+                            for suffix, titles in suffix_dict.items():
+                                if any(word in searched for word in titles ):
+                                    thumb = thumb + suffix
+                            item.thumbnail = get_thumb(thumb + '.png')
+                        else: item.thumbnail = get_thumb(thumb + '.png')
+                    else:
+                        thumb = item.thumbnail
 
         else:
             for thumb, titles in icon_dict.items():
@@ -1662,12 +1675,20 @@ def check_trakt(itemlist):
 
 def stackCheck(values):
     logger.debug()
-    frame = inspect.currentframe()
+    frame = sys._getframe(0)
     while frame:
         if frame.f_code.co_name in values:
             return True
         frame = frame.f_back
     return False
+
+
+def _caller_name(level):
+    """Return the function name at the given call depth (cheap inspect.stack replacement)."""
+    try:
+        return sys._getframe(level + 1).f_code.co_name
+    except ValueError:
+        return ''
 
 
 def callAds(url, host):

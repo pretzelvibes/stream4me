@@ -16,6 +16,7 @@ from platformcode import config, logger, platformtools
 from lib import unshortenit
 
 dict_servers_parameters = {}
+dict_servers_settings = {}
 server_list = {}
 
 
@@ -535,6 +536,10 @@ def get_server_controls_settings(server_name):
     return list_controls, dict_settings
 
 
+def clear_server_settings_cache():
+    dict_servers_settings.clear()
+
+
 def get_server_setting(name, server, default=None):
     """
         Returns the configuration value of the requested parameter.
@@ -558,6 +563,12 @@ def get_server_setting(name, server, default=None):
         @rtype: any
 
         """
+    # Server settings are queried for every item (e.g. the black list), so keep
+    # the parsed values in memory. set_server_setting() invalidates the entry.
+    cached_settings = dict_servers_settings.get(server)
+    if cached_settings is not None:
+        return cached_settings.get(name, default)
+
     # We create the folder if it does not exist
     if not filetools.exists(filetools.join(config.get_data_path(), "settings_servers")):
         filetools.mkdir(filetools.join(config.get_data_path(), "settings_servers"))
@@ -588,11 +599,16 @@ def get_server_setting(name, server, default=None):
             if not filetools.write(file_settings, jsontools.dump(dict_file)):
                 logger.error("ERROR saving file: %s" % file_settings)
 
+    dict_servers_settings[server] = dict_settings
+
     # We return the value of the local parameter 'name' if it exists, if default is not returned
     return dict_settings.get(name, default)
 
 
 def set_server_setting(name, value, server):
+    # Invalidate the in-memory value before writing.
+    dict_servers_settings.pop(server, None)
+
     # We create the folder if it does not exist
     if not filetools.exists(filetools.join(config.get_data_path(), "settings_servers")):
         filetools.mkdir(filetools.join(config.get_data_path(), "settings_servers"))

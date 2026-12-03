@@ -406,7 +406,9 @@ def exists(path, silent=False, vfs=True):
     try:
         if xbmc_vfs and vfs:
             result = bool(xbmcvfs.exists(path))
-            if not result and not path.endswith('/') and not path.endswith('\\'):
+            # For remote URLs the "path + space" fallback would trigger a
+            # second network request for something that cannot be a directory.
+            if not result and '://' not in path and not path.endswith('/') and not path.endswith('\\'):
                 result = bool(xbmcvfs.exists(join(path, ' ').rstrip()))
             return result
         elif path.lower().startswith("smb://"):
@@ -431,7 +433,7 @@ def isfile(path, silent=False, vfs=True):
     path = encode(path)
     try:
         if xbmc_vfs and vfs:
-            if not scrapertools.find_single_match(path, r'(^\w+:\/\/)'):
+            if path.find('://') <= 0:
                 return os.path.isfile(path)
             if path.endswith('/') or path.endswith('\\'):
                 path = path[:-1]
@@ -463,7 +465,7 @@ def isdir(path, silent=False, vfs=True):
     path = encode(path)
     try:
         if xbmc_vfs and vfs:
-            if not scrapertools.find_single_match(path, r'(^\w+:\/\/)'):
+            if path.find('://') <= 0:
                 return os.path.isdir(path)
             if path.endswith('/') or path.endswith('\\'):
                 path = path[:-1]

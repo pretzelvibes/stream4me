@@ -3,7 +3,7 @@
 # Canale per AnimeUnity
 # ------------------------------------------------------------
 
-import json, copy, inspect, html, re, unicodedata
+import json, copy, sys, html, re, unicodedata
 from urllib.parse import quote_plus
 from core import support, httptools, scrapertools, tmdb
 from platformcode import autorenumber, logger
@@ -579,7 +579,7 @@ def episodios(item):
                   )
         )
 
-    if inspect.stack(0)[1][3] not in ['find_episodes']:
+    if sys._getframe(1).f_code.co_name not in ['find_episodes']:
         autorenumber.start(itemlist, item)
     support.videolibrary(itemlist, item)
 

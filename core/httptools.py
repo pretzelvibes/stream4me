@@ -12,8 +12,7 @@ except ImportError:
     import urllib, urlparse, cookielib
 
 import os, time, json
-from threading import Lock
-from core.jsontools import to_utf8
+from threading import Lock, local
 from platformcode import config, logger
 from core import scrapertools
 
@@ -84,6 +83,42 @@ def get_url_headers(url, forced=False):
 
     return url + "|" + "&".join(["%s=%s" % (h, urllib.quote(headers[h])) for h in headers])
 
+# Reuse one requests session per thread/domain so TCP/TLS connections are kept
+# alive. Creating a new session (and a new adapter) for every request was very
+# expensive on low-end devices. Sessions are keyed by the parameters that change
+# their behaviour, and the cache is bounded to avoid unbounded memory growth.
+_sessions = local()
+
+
+def _get_session(domain, use_requests, resolver_dns, cloudscraper_enabled):
+    cache = getattr(_sessions, 'cache', None)
+    if cache is None:
+        cache = {}
+        _sessions.cache = cache
+
+    key = (domain, bool(use_requests), resolver_dns, bool(cloudscraper_enabled))
+    session = cache.get(key)
+    if session is not None:
+        return session
+
+    if cloudscraper_enabled:
+        from lib import cloudscraper
+        from core import resolverdns
+        resolverdns.install_dns_override()
+        session = cloudscraper.create_scraper()
+    else:
+        from lib import requests
+        session = requests.session()
+        if not use_requests:
+            from core import resolverdns
+            session.mount('https://', resolverdns.CipherSuiteAdapter(domain=domain, override_dns=resolver_dns))
+
+    if len(cache) >= 32:
+        cache.clear()
+    cache[key] = session
+    return session
+
+
 def set_cookies(dict_cookie, clear=True, alfa_s=False):
     """
     View a specific cookie in cookies.dat
@@ -128,23 +163,28 @@ def set_cookies(dict_cookie, clear=True, alfa_s=False):
     save_cookies()
 
 def load_cookies(alfa_s=False):
-    cookies_lock.acquire()
-    if os.path.isfile(cookies_file):
-        if not alfa_s: logger.info("Reading cookies file")
-        try:
-            cj.load(cookies_file, ignore_discard=True)
-        except:
-            if not alfa_s: logger.info("The cookie file exists but is illegible, it is deleted")
-            os.remove(cookies_file)
-    cookies_lock.release()
+    with cookies_lock:
+        if os.path.isfile(cookies_file):
+            if not alfa_s: logger.info("Reading cookies file")
+            try:
+                cj.load(cookies_file, ignore_discard=True)
+            except:
+                if not alfa_s: logger.info("The cookie file exists but is illegible, it is deleted")
+                try:
+                    os.remove(cookies_file)
+                except:
+                    pass
 
 load_cookies()
 
 def save_cookies(alfa_s=False):
-    cookies_lock.acquire()
-    if not alfa_s: logger.debug("Saving cookies...")
-    cj.save(cookies_file, ignore_discard=True)
-    cookies_lock.release()
+    with cookies_lock:
+        if not alfa_s: logger.debug("Saving cookies...")
+        try:
+            cj.save(cookies_file, ignore_discard=True)
+        except:
+            # A cookie write failure must never break playback/scraping.
+            logger.error("Unable to save the cookies file")
 
 
 def random_useragent():
@@ -274,18 +314,9 @@ def downloadpage(url, **opt):
     parse = urlparse.urlparse(url)
     domain = parse.netloc
 
-    if opt.get('cloudscraper'):
-        from lib import cloudscraper
-        from core import resolverdns
-        resolverdns.install_dns_override()
-        session = cloudscraper.create_scraper()
-    else:
-        from lib import requests
-        session = requests.session()
-
-        if not opt.get('use_requests', False):
-            from core import resolverdns
-            session.mount('https://', resolverdns.CipherSuiteAdapter(domain=domain, override_dns=config.get_setting('resolver_dns')))
+    use_requests = opt.get('use_requests', False)
+    resolver_dns = None if use_requests else config.get_setting('resolver_dns')
+    session = _get_session(domain, use_requests, resolver_dns, opt.get('cloudscraper'))
 
     req_headers = default_headers.copy()
 
@@ -318,7 +349,17 @@ def downloadpage(url, **opt):
 
     if opt.get('cookies', True):
         session.cookies = cj
-    session.headers.update(req_headers)
+    else:
+        # A reused session keeps the cookie jar assigned by previous calls:
+        # replace it with an empty one so cookies=False still means no cookies.
+        from lib import requests
+        session.cookies = requests.cookies.RequestsCookieJar()
+    if opt.get('cloudscraper'):
+        session.headers.update(req_headers)
+    else:
+        # Reused sessions must not leak headers (e.g. Referer) between requests.
+        session.headers.clear()
+        session.headers.update(req_headers)
 
     proxy_data = {'dict': {}}
 
@@ -360,7 +401,7 @@ def downloadpage(url, **opt):
                         files = {'file': (opt.get('file_name', 'Default'), opt['file'])}
                         file_name = opt.get('file_name', 'Default') + ', Buffer de memoria'
 
-                info_dict = fill_fields_pre(url, opt, proxy_data, file_name)
+                info_dict = fill_fields_pre(url, opt, proxy_data, file_name) if logger.DEBUG_ENABLED else []
                 if opt.get('only_headers', False):
                     # Makes the request with HEAD method
                     req = session.head(url, allow_redirects=opt.get('follow_redirects', True),
@@ -377,12 +418,12 @@ def downloadpage(url, **opt):
                         i -= 1
 
             elif opt.get('only_headers', False):
-                info_dict = fill_fields_pre(url, opt, proxy_data, file_name)
+                info_dict = fill_fields_pre(url, opt, proxy_data, file_name) if logger.DEBUG_ENABLED else []
                 # Makes the request with HEAD method
                 req = session.head(url, allow_redirects=opt.get('follow_redirects', True),
                                    timeout=opt['timeout'])
             else:
-                info_dict = fill_fields_pre(url, opt, proxy_data, file_name)
+                info_dict = fill_fields_pre(url, opt, proxy_data, file_name) if logger.DEBUG_ENABLED else []
                 # Makes the request with GET method
                 req = session.get(url, allow_redirects=opt.get('follow_redirects', True),
                                   timeout=opt['timeout'])
@@ -397,7 +438,7 @@ def downloadpage(url, **opt):
                 response['code'] = traceback.format_exc()
                 info_dict.append(('Response code', str(e)))
                 info_dict.append(('Finished in', time.time() - inicio))
-                if not opt.get('alfa_s', False):
+                if logger.DEBUG_ENABLED and not opt.get('alfa_s', False):
                     show_infobox(info_dict)
                 return type('HTTPResponse', (), response)
             else:
@@ -447,9 +488,16 @@ def downloadpage(url, **opt):
     if not response['data']:
         response['data'] = ''
 
-    try:
-        response['json'] = to_utf8(req.json())
-    except:
+    # Avoid paying the cost of an exception for every HTML response: only
+    # attempt JSON decoding when the content can actually be JSON.
+    data = response['data']
+    content_type = (req.headers.get('Content-Type') or '').lower()
+    if data and ('json' in content_type or not content_type or data.lstrip()[:1] in ('{', '[')):
+        try:
+            response['json'] = json.loads(data)
+        except:
+            response['json'] = dict()
+    else:
         response['json'] = dict()
 
     response['code'] = response_code
@@ -458,12 +506,15 @@ def downloadpage(url, **opt):
 
     info_dict, response = fill_fields_post(info_dict, req, response, req_headers, inicio)
 
-    if opt.get('cookies', True):
+    # Persist cookies only when the response actually set some; writing the
+    # cookie file after every request was a major source of I/O stalls.
+    if opt.get('cookies', True) and req.cookies:
         save_cookies(alfa_s=opt.get('alfa_s', False))
 
-    if not 'api.themoviedb' in url and not opt.get('alfa_s', False):
+    if logger.DEBUG_ENABLED and not 'api.themoviedb' in url and not opt.get('alfa_s', False):
         show_infobox(info_dict)
-    if not config.get_setting("debug"): logger.info('Page URL:',url)
+    if logger.DEBUG_ENABLED:
+        logger.info('Page URL:', url)
     return type('HTTPResponse', (), response)
 
 def fill_fields_pre(url, opt, proxy_data, file_name):
@@ -489,18 +540,18 @@ def fill_fields_pre(url, opt, proxy_data, file_name):
 
 
 def fill_fields_post(info_dict, req, response, req_headers, inicio):
+    # response['success'] is required by callers; the (expensive) diagnostic
+    # list is only built when debug logging is enabled.
+    response['success'] = response['code'] == 200
+
+    if not logger.DEBUG_ENABLED:
+        return info_dict, response
+
     try:
         info_dict.append(('Cookies', req.cookies))
         info_dict.append(('Data Encoding', req.encoding))
         info_dict.append(('Response code', response['code']))
-
-        if response['code'] == 200:
-            info_dict.append(('Success', 'True'))
-            response['success'] = True
-        else:
-            info_dict.append(('Success', 'False'))
-            response['success'] = False
-
+        info_dict.append(('Success', 'True' if response['success'] else 'False'))
         info_dict.append(('Response data length', len(response['data'])))
 
         info_dict.append(('Request Headers', ''))

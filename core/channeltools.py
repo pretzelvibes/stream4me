@@ -9,6 +9,7 @@ from platformcode import config, logger
 
 DEFAULT_UPDATE_URL = "/channels/"
 dict_channels_parameters = dict()
+dict_channels_settings = dict()
 default_file = dict()
 
 remote_path = 'https://raw.githubusercontent.com/Stream4me/media/master/'
@@ -102,7 +103,8 @@ def get_channel_json(channel_name):
         if filetools.isfile(channel_path):
             logger.debug("channel_data=" + channel_path)
             channel_json = jsontools.load(filetools.read(channel_path))
-            logger.debug("channel_json= %s" % channel_json)
+            if logger.DEBUG_ENABLED:
+                logger.debug("channel_json= %s" % channel_json)
 
     except Exception as ex:
         template = "An exception of type %s occured. Arguments:\n%r"
@@ -233,6 +235,10 @@ def get_default_settings(channel_name):
     return channel_controls
 
 
+def clear_channel_settings_cache():
+    dict_channels_settings.clear()
+
+
 def get_channel_setting(name, channel, default=None):
     from core import filetools
     """
@@ -257,6 +263,13 @@ def get_channel_setting(name, channel, default=None):
     @rtype: any
 
     """
+    # Channel settings are read very often (e.g. once per channel while building
+    # the channel list). Cache the parsed settings for the lifetime of the
+    # process; set_channel_setting() invalidates the entry on writes.
+    cached_settings = dict_channels_settings.get(channel)
+    if cached_settings is not None:
+        return cached_settings.get(name, default)
+
     file_settings = filetools.join(config.get_data_path(), "settings_channels", channel + "_data.json")
     dict_settings = {}
     dict_file = {}
@@ -286,6 +299,8 @@ def get_channel_setting(name, channel, default=None):
             if not filetools.write(file_settings, json_data, silent=True):
                 logger.error("ERROR saving file: %s" % file_settings)
 
+    dict_channels_settings[channel] = dict_settings
+
     # We return the value of the local parameter 'name' if it exists, if default is not returned
     return dict_settings.get(name, default)
 
@@ -313,6 +328,9 @@ def set_channel_setting(name, value, channel):
     @rtype: str, None
 
     """
+    # Invalidate the in-memory value before writing.
+    dict_channels_settings.pop(channel, None)
+
     # We create the folder if it does not exist
     if not filetools.exists(filetools.join(config.get_data_path(), "settings_channels")):
         filetools.mkdir(filetools.join(config.get_data_path(), "settings_channels"))

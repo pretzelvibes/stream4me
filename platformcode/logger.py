@@ -2,7 +2,7 @@
 # --------------------------------------------------------------------------------
 # Logger (kodi)
 # --------------------------------------------------------------------------------
-import inspect,os, xbmc, sys
+import os, xbmc, sys
 from platformcode import config
 
 # for test suite
@@ -40,7 +40,7 @@ def log(*args, **kwargs):
         global recordedLog
         recordedLog += msg + '\n'
         return
-    frame = inspect.currentframe().f_back.f_back
+    frame = sys._getframe(2)
     filename = frame.f_code.co_filename
     filename = os.path.basename(filename).split('.')[0]
     xbmc.log(LOG_FORMAT.format(addname=config.PLUGIN_NAME,

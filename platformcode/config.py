@@ -15,6 +15,22 @@ __dev_mode = None
 channels_data = dict()
 changelogFile = xbmc.translatePath("special://profile/addon_data/plugin.video.s4me/changelog.txt")
 
+# Performance caches. Kodi's getAddonInfo/translatePath/getLocalizedString/getSetting
+# cross into the Kodi C++ layer on every call, so caching them avoids thousands of
+# redundant calls during a single directory render. They are invalidated when a
+# setting is written or when Kodi notifies a settings change.
+__paths_cache = {}
+__platform_cache = {}
+__localized_cache = {}
+__settings_cache = {}
+__system_platform_cache = None
+__skin_cache = None
+
+
+def clear_settings_cache():
+    """Drop the global settings cache (call after external settings changes)."""
+    __settings_cache.clear()
+
 
 def get_addon_core():
     return __settings__
@@ -33,7 +49,7 @@ def get_addon_version(with_fix=True):
 def get_addon_version_fix():
     global __version_fix
     ret = __version_fix
-    if not ret:
+    if ret is None:
         if not dev_mode():
             try:
                 sha = open(os.path.join(get_runtime_path(), 'last_commit.txt')).readline()
@@ -42,12 +58,13 @@ def get_addon_version_fix():
                 ret = '??'
         else:
             ret = 'DEV'
+        __version_fix = ret
     return ret
 
 
 def dev_mode():
     global __dev_mode
-    if not __dev_mode:
+    if __dev_mode is None:
         __dev_mode = os.path.isdir(get_runtime_path() + '/.git')
     return __dev_mode
 
@@ -66,6 +83,10 @@ def get_platform(full_version=False):
             'plaform': (str) is made up of "kodi-" or "xbmc-" plus the version name as appropriate.
         If the full_version parameter is False (default) the value of the 'plaform' key from the previous dictionary is returned.
     """
+    ret = __platform_cache.get(full_version)
+    if ret is not None:
+        return ret.copy() if full_version else ret
+
     import re
 
     ret = {}
@@ -93,8 +114,10 @@ def get_platform(full_version=False):
     else:
         ret['platform'] = "kodi-" + ret['name_version']
 
+    __platform_cache[True] = ret
+    __platform_cache[False] = ret['platform']
     if full_version:
-        return ret
+        return ret.copy()
     else:
         return ret['platform']
 
@@ -109,14 +132,13 @@ def get_videolibrary_support():
 
 def get_channel_url(findhostMethod=None, name=None, forceFindhost=False):
     from core import jsontools
-    import inspect
 
     LOCAL_FILE = os.path.join(get_runtime_path(), "channels.json")
     global channels_data
     if not channels_data:
         with open(LOCAL_FILE) as f:
             channels_data = jsontools.load(f.read())
-    frame = inspect.currentframe().f_back
+    frame = sys._getframe(1)
     if not name:
         name = os.path.basename(frame.f_code.co_filename).replace('.py', '')
     if findhostMethod:
@@ -131,14 +153,17 @@ def get_channel_url(findhostMethod=None, name=None, forceFindhost=False):
 
 def get_system_platform():
     """ function: to recover the platform that xbmc is running """
-    platform = "unknown"
-    if xbmc.getCondVisibility("system.platform.linux"):
-        platform = "linux"
-    elif xbmc.getCondVisibility("system.platform.windows"):
-        platform = "windows"
-    elif xbmc.getCondVisibility("system.platform.osx"):
-        platform = "osx"
-    return platform
+    global __system_platform_cache
+    if __system_platform_cache is None:
+        platform = "unknown"
+        if xbmc.getCondVisibility("system.platform.linux"):
+            platform = "linux"
+        elif xbmc.getCondVisibility("system.platform.windows"):
+            platform = "windows"
+        elif xbmc.getCondVisibility("system.platform.osx"):
+            platform = "osx"
+        __system_platform_cache = platform
+    return __system_platform_cache
 
 
 def get_all_settings_addon():
@@ -206,25 +231,33 @@ def get_setting(name, channel="", server="", default=None):
     # Global setting
     else:
         # logger.info("get_setting reading main setting '"+name+"'")
+        if name in __settings_cache:
+            return __settings_cache[name]
+
         value = __settings__.getSetting(name)
         if not value:
+            # Do not cache the caller-provided default: different callers may
+            # use different defaults for a setting that is not stored yet.
             return default
+
         # Translate Path if start with "special://"
         if value.startswith("special://") and "videolibrarypath" not in name:
             value = xbmc.translatePath(value)
 
         # hack para devolver el tipo correspondiente
         if value == "true":
-            return True
+            value = True
         elif value == "false":
-            return False
+            value = False
         else:
             # special case return as str
             try:
                 value = int(value)
             except ValueError:
                 pass
-            return value
+
+        __settings_cache[name] = value
+        return value
 
 
 def set_setting(name, value, channel="", server=""):
@@ -263,10 +296,11 @@ def set_setting(name, value, channel="", server=""):
                 else:
                     value = "false"
 
-            elif isinstance(value, (int, long)):
+            elif isinstance(value, int):
                 value = str(value)
 
             __settings__.setSetting(name, value)
+            __settings_cache.pop(name, None)
 
         except Exception as ex:
             from platformcode import logger
@@ -277,6 +311,10 @@ def set_setting(name, value, channel="", server=""):
 
 
 def get_localized_string(code):
+    dev = __localized_cache.get(code)
+    if dev is not None:
+        return dev
+
     dev = __language__(code)
 
     try:
@@ -287,6 +325,7 @@ def get_localized_string(code):
     except:
         pass
 
+    __localized_cache[code] = dev
     return dev
 
 def get_localized_category(categ):
@@ -317,25 +356,42 @@ def get_temp_file(filename):
 
 
 def get_runtime_path():
-    return xbmc.translatePath(__settings__.getAddonInfo('Path'))
+    ret = __paths_cache.get('runtime')
+    if ret is None:
+        ret = xbmc.translatePath(__settings__.getAddonInfo('Path'))
+        __paths_cache['runtime'] = ret
+    return ret
 
 
 def get_data_path():
+    dev = __paths_cache.get('data')
+    if dev is not None:
+        return dev
+
     dev = xbmc.translatePath(__settings__.getAddonInfo('Profile'))
 
     # Create the directory if it doesn't exist
     if not os.path.exists(dev):
         os.makedirs(dev)
 
+    __paths_cache['data'] = dev
     return dev
 
 
 def get_icon():
-    return xbmc.translatePath(__settings__.getAddonInfo('icon'))
+    ret = __paths_cache.get('icon')
+    if ret is None:
+        ret = xbmc.translatePath(__settings__.getAddonInfo('icon'))
+        __paths_cache['icon'] = ret
+    return ret
 
 
 def get_fanart():
-    return xbmc.translatePath(__settings__.getAddonInfo('fanart'))
+    ret = __paths_cache.get('fanart')
+    if ret is None:
+        ret = xbmc.translatePath(__settings__.getAddonInfo('fanart'))
+        __paths_cache['fanart'] = ret
+    return ret
 
 
 def get_cookie_data():
@@ -439,7 +495,10 @@ def get_language():
     return get_localized_string(20001)
 
 def get_skin():
-    import xbmc
-    from core import jsontools
-    js = '{"jsonrpc": "2.0", "method": "Settings.GetSettingValue", "params": {"setting": "lookandfeel.skin"}, "id": 1 }'
-    return jsontools.load(xbmc.executeJSONRPC(js)).get('result', {}).get('value')
+    global __skin_cache
+    if __skin_cache is None:
+        import xbmc
+        from core import jsontools
+        js = '{"jsonrpc": "2.0", "method": "Settings.GetSettingValue", "params": {"setting": "lookandfeel.skin"}, "id": 1 }'
+        __skin_cache = jsontools.load(xbmc.executeJSONRPC(js)).get('result', {}).get('value')
+    return __skin_cache

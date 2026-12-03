@@ -101,6 +101,7 @@ def getchanneltypes(view="thumb_"):
 def filterchannels(category, view="thumb_"):
     from core import channeltools
     logger.debug('Filter Channels ' + category)
+    tiny_mode = config.get_setting('tiny_mode')
 
     channelslist = []
 
@@ -111,18 +112,19 @@ def filterchannels(category, view="thumb_"):
         appenddisabledchannels = True
 
     channel_path = os.path.join(config.get_runtime_path(), 'channels', '*.json')
-    logger.debug("channel_path = %s" % channel_path)
+    if logger.DEBUG_ENABLED:
+        logger.debug("channel_path = %s" % channel_path)
 
     channel_files = glob.glob(channel_path)
-    logger.debug("channel_files found %s" % (len(channel_files)))
+    if logger.DEBUG_ENABLED:
+        logger.debug("channel_files found %s" % (len(channel_files)))
 
     # Channel Language
     channel_language = auto_filter()
-    logger.debug("channel_language=%s" % channel_language)
+    if logger.DEBUG_ENABLED:
+        logger.debug("channel_language=%s" % channel_language)
 
     for channel_path in channel_files:
-        logger.debug("channel in for = %s" % channel_path)
-
         channel = os.path.basename(channel_path).replace(".json", "")
 
         try:
@@ -134,7 +136,8 @@ def filterchannels(category, view="thumb_"):
             # If it's not a channel we skip it
             if not channel_parameters["channel"]:
                 continue
-            logger.debug("channel_parameters=%s" % repr(channel_parameters))
+            if logger.DEBUG_ENABLED:
+                logger.debug("channel_parameters=%s" % repr(channel_parameters))
 
             # If you prefer the banner and the channel has it, now change your mind
             if view == "banner_" and "banner" in channel_parameters:
@@ -144,15 +147,11 @@ def filterchannels(category, view="thumb_"):
             if not channel_parameters["active"]:
                 continue
 
-            # [TINY] tiny mode: mostra solo i canali con tiny:true nel json
-            if config.get_setting('tiny_mode'):
-                try:
-                    import json as _json
-                    with open(channel_path) as _f:
-                        if not _json.load(_f).get('tiny', False):
-                            continue
-                except Exception:
-                    pass
+            # [TINY] tiny mode: mostra solo i canali con tiny:true nel json.
+            # The value is already available in the cached channel parameters,
+            # so there is no need to re-read and re-parse the JSON file.
+            if tiny_mode and not channel_parameters.get('tiny', False):
+                continue
 
             # The channel is skipped if it is not active and we are not activating / deactivating the channels
             channel_status = config.get_setting("enabled", channel_parameters["channel"])

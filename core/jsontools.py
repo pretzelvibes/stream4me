@@ -19,9 +19,8 @@ def load(*args, **kwargs):
         silent = kwargs['silent']
         kwargs.pop('silent')
 
-    if "object_hook" not in kwargs:
-        kwargs["object_hook"] = to_utf8
-
+    # json.loads already returns str keys/values on Python 3, so the old
+    # to_utf8 object_hook only rebuilt every dict/list for nothing.
     try:
         value = json.loads(*args, **kwargs)
     except:

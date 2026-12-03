@@ -4,7 +4,7 @@
 # ----------------------------------------------------------
 import re
 
-import requests, sys, inspect
+import requests, sys
 from core import support, tmdb, httptools
 from platformcode import autorenumber, logger, config
 import random, string
@@ -144,7 +144,7 @@ def peliculas(item):
             itlist.append(it)
 
         if pagination and len(itemlist) >= pagination:
-            if inspect.stack(0)[1][3] != 'get_newest':
+            if sys._getframe(1).f_code.co_name != 'get_newest':
                 itlist.append(
                     item.clone(action='peliculas',
                         title=support.typo(config.get_localized_string(30992), 'color std bold'),
@@ -194,7 +194,7 @@ def episodios(item):
                     action= 'findvideos',
                     video_id= episode['video_id']))
 
-    if inspect.stack(0)[1][3] not in ['find_episodes']:
+    if sys._getframe(1).f_code.co_name not in ['find_episodes']:
         autorenumber.start(itemlist, item)
 
     support.videolibrary(itemlist,item)
