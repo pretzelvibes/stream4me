@@ -127,6 +127,64 @@ _HOME_CACHE = {'ts': 0.0, 'data': None}
 _EVENT_CACHE = {}
 _EVENT_TTL = 3 * 60
 
+# Cache su disco: ogni invocazione di Kodi e' un processo separato, quindi le
+# cache in memoria non sopravvivono alla navigazione tra i menu. Salvando le
+# liste gia' decifrate, tornare su "Eventi Live" entro il TTL e' immediato.
+_CACHE_DIR = {'path': None}
+
+
+def _cache_dir():
+    if _CACHE_DIR['path'] is None:
+        path = ''
+        try:
+            path = support.config.get_data_path()
+        except Exception:
+            path = ''
+        if not path:
+            path = (os.environ.get('TEMP') or os.environ.get('TMPDIR') or
+                    os.path.expanduser('~'))
+        path = os.path.join(path, 'cache_streamcorner')
+        try:
+            if not os.path.isdir(path):
+                os.makedirs(path)
+        except Exception:
+            pass
+        _CACHE_DIR['path'] = path
+    return _CACHE_DIR['path']
+
+
+def _cache_file(name):
+    name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(name))[:120]
+    return os.path.join(_cache_dir(), name + '.json')
+
+
+def _cache_read(name, ttl):
+    try:
+        path = _cache_file(name)
+        if not os.path.isfile(path):
+            return None
+        if ttl and time.time() - os.path.getmtime(path) > ttl:
+            return None
+        with open(path, 'r', encoding='utf-8') as handle:
+            return json.load(handle)
+    except Exception:
+        return None
+
+
+def _cache_write(name, data):
+    try:
+        directory = _cache_dir()
+        if not os.path.isdir(directory):
+            os.makedirs(directory)
+        path = _cache_file(name)
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 # Provider mostrati nella Home del sito (sezione LIVE).
 _HOME_PROVIDERS = ('admin', 'nfl', 'nba', 'alpha', 'beta', 'charlie', '001')
 
@@ -419,17 +477,47 @@ def _hosts(force=False):
     if not force and _HOSTS_CACHE['hosts'] and now - _HOSTS_CACHE['ts'] < _HOSTS_TTL:
         return list(_HOSTS_CACHE['hosts'])
 
+    if not force:
+        # Gli host pubblicati restano validi a lungo: se li abbiamo gia' visti
+        # (anche in una invocazione precedente) non serve rileggere il sito.
+        cached = _cache_read('hosts', _HOSTS_TTL)
+        if isinstance(cached, list) and cached:
+            hosts = list(cached)
+            random.shuffle(hosts)
+            _HOSTS_CACHE['hosts'] = hosts
+            _HOSTS_CACHE['ts'] = now
+            return list(hosts)
+
+        # Primo avvio: usa subito la lista nota. La discovery (lenta: pagina +
+        # asset JS) viene fatta solo se questi host non rispondono.
+        hosts = list(_FALLBACK_HOSTS)
+        random.shuffle(hosts)
+        _HOSTS_CACHE['hosts'] = hosts
+        _HOSTS_CACHE['ts'] = now
+        return list(hosts)
+
     discovered = _discover_hosts()
     hosts = discovered or list(_FALLBACK_HOSTS)
     random.shuffle(hosts)
     _HOSTS_CACHE['hosts'] = hosts
     _HOSTS_CACHE['ts'] = now
+    if discovered:
+        _cache_write('hosts', hosts)
     logger.info('streamcorner: %d host data disponibili' % len(hosts))
     return list(hosts)
 
 
 def _provider(provider, item_id=None, refresh_hosts=False):
     """Legge un provider (/corner?p=...) provando piu' host data."""
+    is_list = item_id in (None, '')
+    cache_name = 'list_' + str(provider) if is_list else None
+    if cache_name and not refresh_hosts:
+        # Lista gia' decifrata da una invocazione precedente: nessuna rete,
+        # nessuna decifratura WASM.
+        cached = _cache_read(cache_name, _LIST_TTL)
+        if cached is not None:
+            return cached
+
     body, ctx = _build_body(provider, item_id)
     path = '/corner?p=' + provider
     if item_id not in (None, ''):
@@ -471,6 +559,8 @@ def _provider(provider, item_id=None, refresh_hosts=False):
     if parsed is None:
         _FAIL_CACHE['ts'] = time.time()
         logger.error('streamcorner: provider %s non disponibile' % provider)
+    elif cache_name:
+        _cache_write(cache_name, parsed)
     return parsed
 
 
@@ -948,34 +1038,46 @@ def _home_events():
             else:
                 _merge_event(target, event)
 
-    # Gli eventi Home possono usare anche le sorgenti gia' presenti in Extra.
-    extra = _extra_events()
-    if extra:
-        for extra_event in extra:
-            target = None
-            for candidate in merged:
-                if _events_match(candidate, extra_event):
-                    target = candidate
-                    break
-            if target is None:
-                continue
-            for source in extra_event.get('sources') or []:
-                stream_id = source.get('stream_id')
-                if not stream_id:
-                    continue
-                provider = source.get('provider') or 'extra'
-                if any(s.get('provider') == provider and
-                       s.get('stream_id') == stream_id
-                       for s in target['sources']):
-                    continue
-                target['sources'].append({
-                    'provider': provider,
-                    'group': source.get('group') or '',
-                    'stream_id': stream_id,
-                    'name': source.get('name') or target['name'],
-                })
-
     return merged
+
+
+def _merge_extra_sources(events):
+    """Aggiunge alle voci le sorgenti del provider Extra che combaciano.
+
+    E' volutamente separata da _home_events: la lista deve restare veloce e
+    non pagare la decifratura della lista Extra (centinaia di KB). Viene
+    chiamata solo quando servono davvero piu' sorgenti (apertura evento).
+    """
+    extra = _extra_events()
+    if not extra:
+        return False
+
+    changed = False
+    for extra_event in extra:
+        target = None
+        for candidate in events:
+            if _events_match(candidate, extra_event):
+                target = candidate
+                break
+        if target is None:
+            continue
+        for source in extra_event.get('sources') or []:
+            stream_id = source.get('stream_id')
+            if not stream_id:
+                continue
+            provider = source.get('provider') or 'extra'
+            if any(s.get('provider') == provider and
+                   s.get('stream_id') == stream_id
+                   for s in target['sources']):
+                continue
+            target['sources'].append({
+                'provider': provider,
+                'group': source.get('group') or '',
+                'stream_id': stream_id,
+                'name': source.get('name') or target.get('name') or '',
+            })
+            changed = True
+    return changed
 
 
 # Durata plausibile (secondi) usata quando il provider non fornisce end_time,
@@ -1595,7 +1697,11 @@ def sources(item):
 def _event_items(item, events, wanted, by_start=False):
     itemlist = []
     for event in events:
-        status = event.get('status') or _event_status(event)
+        # Ricalcola lo stato da start/end: la lista puo' arrivare dalla cache
+        # su disco e uno stato salvato 10 minuti fa sarebbe ormai vecchio.
+        status = _event_status(event)
+        if status == 'unknown':
+            status = event.get('status') or 'unknown'
         if status not in wanted:
             continue
 
@@ -1683,30 +1789,8 @@ def _detail_streams(detail):
     return [stream for stream in streams if isinstance(stream, dict)]
 
 
-def event_sources(item):
-    logger.debug()
-    event = getattr(item, 'live_event', None)
-    if not event:
-        # Item ricreato da preferiti o da un link diretto: una sola sorgente.
-        stream_id = item.url or ''
-        provider = getattr(item, 'live_provider', '') or ''
-        if '|' in stream_id:
-            provider, stream_id = stream_id.split('|', 1)
-        provider = provider or 'extra'
-        detail = _event_detail(stream_id, provider) if stream_id else None
-        if not detail and provider != 'extra':
-            detail = _event_detail(stream_id, 'extra')
-            provider = 'extra'
-        if not detail:
-            _notify('Evento non disponibile')
-            return []
-        event = {
-            'name': detail.get('event_name') or item.title,
-            'poster': detail.get('poster') or '',
-            'sources': [
-                {'provider': provider, 'stream_id': stream_id, 'name': ''}],
-        }
-
+def _event_source_items(item, event):
+    """Voci riproducibili ricavate dalle sorgenti gia' note dell'evento."""
     itemlist = []
     seen = set()
     for source in event.get('sources') or []:
@@ -1743,6 +1827,39 @@ def event_sources(item):
             )
             new_item.live_event = event
             itemlist.append(new_item)
+    return itemlist
+
+
+def event_sources(item):
+    logger.debug()
+    event = getattr(item, 'live_event', None)
+    if not event:
+        # Item ricreato da preferiti o da un link diretto: una sola sorgente.
+        stream_id = item.url or ''
+        provider = getattr(item, 'live_provider', '') or ''
+        if '|' in stream_id:
+            provider, stream_id = stream_id.split('|', 1)
+        provider = provider or 'extra'
+        detail = _event_detail(stream_id, provider) if stream_id else None
+        if not detail and provider != 'extra':
+            detail = _event_detail(stream_id, 'extra')
+            provider = 'extra'
+        if not detail:
+            _notify('Evento non disponibile')
+            return []
+        event = {
+            'name': detail.get('event_name') or item.title,
+            'poster': detail.get('poster') or '',
+            'sources': [
+                {'provider': provider, 'stream_id': stream_id, 'name': ''}],
+        }
+
+    itemlist = _event_source_items(item, event)
+    if not itemlist:
+        # Le sorgenti Home non hanno prodotto nulla: solo ora paghiamo la
+        # lista Extra (pesante) come fallback.
+        if _merge_extra_sources([event]):
+            itemlist = _event_source_items(item, event)
 
     if not itemlist:
         _notify('Nessuna sorgente disponibile')
