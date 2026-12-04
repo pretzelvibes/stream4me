@@ -1238,6 +1238,20 @@ _IMAGE_HLS_HOSTS = (
     'play.aurasportsplayer.cfd',
 )
 
+# Embed che si risolvono ma il cui CDN (candyshop.st / edgestream3.pro)
+# risponde 403 alla rete dell'utente: la sorgente arriverebbe a Kodi come URL
+# non riproducibile. Se il CDN torna disponibile basta svuotare questa lista.
+_CDN_BLOCKED_HOSTS = (
+    '104game.click',
+    'embedme.st',
+    'streamec.st',
+    'candyshop.st',
+    'edgestream3.pro',
+)
+
+_UNSUPPORTED_EMBED_HOSTS = (_JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS +
+                            _CDN_BLOCKED_HOSTS)
+
 
 def _host_in(url, hosts):
     try:
@@ -1262,6 +1276,8 @@ def _source_supported(stream):
     if _host_in(embed, _JS_ONLY_EMBED_HOSTS):
         return False
     if _host_in(embed, _IMAGE_HLS_HOSTS):
+        return False
+    if _host_in(embed, _CDN_BLOCKED_HOSTS):
         return False
     path = embed.split('?')[0].lower()
     if path.endswith('.mpd'):
@@ -1394,9 +1410,9 @@ def _streams(data, include_drm=None):
 
         if not url or not _is_url(url):
             continue
-        if (_host_in(url, _JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS) or
-                _host_in(raw_url, _JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS)):
-            # Player solo-JS o HLS di immagini: non riproducibili qui.
+        if (_host_in(url, _UNSUPPORTED_EMBED_HOSTS) or
+                _host_in(raw_url, _UNSUPPORTED_EMBED_HOSTS)):
+            # Player solo-JS, HLS di immagini o CDN che risponde 403.
             continue
         is_dash = '.mpd' in url.lower().split('?')[0]
         drm = bool(keys) or not _playable(url)
