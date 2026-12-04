@@ -1221,6 +1221,56 @@ def _playable(url):
     return True
 
 
+# Player che costruiscono il flusso con JavaScript offuscato: nell'HTML non
+# c'e' alcun URL media e serve eseguire il browser per ottenerlo. Le pagine
+# Home (amazon/taifood) e il resolver di cinevid non sono quindi risolvibili
+# in Python e vanno nascosti invece di mostrare un server che poi fallisce.
+_JS_ONLY_EMBED_HOSTS = (
+    'amazon.com.getsugatensho.sbs',
+    'taifood-blog.asia',
+    'cinevid.sbs',
+)
+
+# HLS "mimetizzato" in immagini (segmenti .png/.webp): servirebbe un decoder
+# locale dei segmenti, non ancora disponibile.
+_IMAGE_HLS_HOSTS = (
+    'embedme.cfd',
+    'play.aurasportsplayer.cfd',
+)
+
+
+def _host_in(url, hosts):
+    try:
+        host = urlparse(url).netloc.lower().split('@')[-1].split(':')[0]
+    except Exception:
+        return False
+    return any(host == bad or host.endswith('.' + bad) for bad in hosts)
+
+
+def _source_supported(stream):
+    """True se la sorgente evento e' riproducibile con questo addon.
+
+    Filtro volutamente statico (nessuna richiesta di rete) per non rallentare
+    la lista: scarta VIP, player solo-JS, HLS fatto di immagini e manifest
+    DRM/DASH.
+    """
+    if not isinstance(stream, dict) or _is_vip(stream):
+        return False
+    embed = (stream.get('embed_url') or '').strip()
+    if not embed:
+        return False
+    if _host_in(embed, _JS_ONLY_EMBED_HOSTS):
+        return False
+    if _host_in(embed, _IMAGE_HLS_HOSTS):
+        return False
+    path = embed.split('?')[0].lower()
+    if path.endswith('.mpd'):
+        return False
+    if any(word in path for word in ('widevine', 'cenc', 'playready', 'drm')):
+        return False
+    return True
+
+
 def _decode_token(token):
     """Decodifica il parametro ?p= degli embed in {name, stream_url, keys}.
 
@@ -1343,6 +1393,10 @@ def _streams(data, include_drm=None):
                 name = (config.get('name') or '').strip() or name
 
         if not url or not _is_url(url):
+            continue
+        if (_host_in(url, _JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS) or
+                _host_in(raw_url, _JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS)):
+            # Player solo-JS o HLS di immagini: non riproducibili qui.
             continue
         is_dash = '.mpd' in url.lower().split('?')[0]
         drm = bool(keys) or not _playable(url)
@@ -1805,7 +1859,7 @@ def _event_source_items(item, event):
             _FAIL_CACHE['ts'] = 0
             continue
         for stream in _detail_streams(detail):
-            if _is_vip(stream):
+            if not _source_supported(stream):
                 continue
             embed = (stream.get('embed_url') or '').strip()
             if not embed or embed in seen:
