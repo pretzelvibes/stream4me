@@ -1683,8 +1683,8 @@ def _resolve_embed(url, depth=0, seen=None, referer=None):
 # la playlist con il Referer giusto, riscrive i segmenti verso 127.0.0.1 e
 # li decodifica in TS prima di consegnarli al player.
 #
-# La decodifica (KWP1 / TS / TIKTIKPX+gzip) e' in core/pngsegment.py, la
-# stessa usata dal canale TimStreams. Cache e prefetch evitano di far
+# La decodifica (KWP1 / TS / TIKTIKPX+gzip) e' in core/pngsegment.py,
+# derivata dal decoder del canale TimStreams. Cache e prefetch evitano di far
 # aspettare il player a ogni segmento, cosa importante sui dispositivi lenti.
 
 _PROXY_LOCK = threading.Lock()
