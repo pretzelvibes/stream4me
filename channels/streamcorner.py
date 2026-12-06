@@ -2311,6 +2311,100 @@ def _detail_streams(detail):
     return [stream for stream in streams if isinstance(stream, dict)]
 
 
+_GENERIC_SOURCE_RE = re.compile(
+    r'^(?:stream|server|source|sorgente|canale|channel)\s*#?\s*\d*'
+    r'(?:\s*(?:hd|sd|fhd|uhd))?$', re.I)
+
+# Nome leggibile del player, per non mostrare solo il dominio grezzo.
+_EMBED_BRANDS = (
+    ('aurasportsplayer', 'AuraSports'),
+    ('streamxhd1', 'StreamXHD'),
+    ('embedme', 'EmbedMe'),
+    ('104game', '104Game'),
+    ('streamec', 'StreamEC'),
+    ('xstream', 'XStream'),
+    ('candyshop', 'CandyShop'),
+    ('edgestream', 'EdgeStream'),
+)
+
+# Sigle canale note, cosi' "espn" diventa "ESPN" e "espn2" "ESPN 2".
+_CHANNEL_ALIASES = {
+    'espn': 'ESPN',
+    'espn2': 'ESPN 2',
+    'espn3': 'ESPN 3',
+    'espn4': 'ESPN 4',
+    'telemundo': 'Telemundo',
+    'dsports': 'DSports',
+    'dazn': 'DAZN',
+    'fox': 'Fox',
+    'foxsports': 'Fox Sports',
+    'tnt': 'TNT',
+    'tntsports': 'TNT Sports',
+}
+
+
+def _embed_brand(url):
+    """Nome leggibile dell'host del player (AuraSports, StreamXHD, ...)."""
+    low = (url or '').lower()
+    for key, name in _EMBED_BRANDS:
+        if key in low:
+            return name
+    origin = _origin(url).replace('https://', '').replace('http://', '')
+    return origin
+
+
+def _embed_channel(url):
+    """Codice canale ricavabile dall'URL, solo quando e' affidabile.
+
+    Esempi: /event/espn-401875029 -> ESPN, ?stream=disney15 -> disney15.
+    Per gli altri host si restituisce stringa vuota: meglio niente che un
+    identificativo interno senza significato.
+    """
+    parts = urlparse(url or '')
+    host = parts.netloc.lower()
+
+    if 'streamxhd1' in host:
+        values = parse_qs(parts.query).get('stream')
+        if values and values[0].strip():
+            code = values[0].strip()
+            return _CHANNEL_ALIASES.get(code.lower(), code)
+
+    if 'aurasportsplayer' in host:
+        match = re.search(r'/event/([^/?#]+)', parts.path, re.I)
+        if match:
+            slug = match.group(1)
+            prefix = slug.split('-', 1)[0].lower()
+            if prefix:
+                return _CHANNEL_ALIASES.get(
+                    prefix, prefix.upper() if prefix.isalpha() else '')
+
+    return ''
+
+
+def _source_title(stream):
+    """Titolo leggibile di una sorgente evento.
+
+    Usa il source_name del provider quando e' parlante; se e' solo
+    "STREAM 1" aggiunge il brand del player e, quando ricavabile, la sigla
+    del canale. Nessuna richiesta di rete: solo dati gia' presenti.
+    """
+    embed = (stream.get('embed_url') or '').strip()
+    raw = (stream.get('source_name') or '').strip()
+    generic = not raw or bool(_GENERIC_SOURCE_RE.match(raw))
+    title = raw or 'Server'
+
+    brand = _embed_brand(embed)
+    if brand and brand.lower() not in title.lower():
+        title = u'%s \u00b7 %s' % (title, brand)
+
+    if generic:
+        channel = _embed_channel(embed)
+        if channel and channel.lower() not in title.lower():
+            title = u'%s (%s)' % (title, channel)
+
+    return title
+
+
 def _event_source_items(item, event):
     """Voci riproducibili ricavate dalle sorgenti gia' note dell'evento."""
     itemlist = []
@@ -2334,10 +2428,7 @@ def _event_source_items(item, event):
                 continue
             seen.add(embed)
 
-            name = (stream.get('source_name') or '').strip() or 'Server'
-            origin = _origin(embed).replace('https://', '').replace('http://', '')
-            if origin:
-                name = u'%s \u00b7 %s' % (name, origin)
+            name = _source_title(stream)
 
             new_item = item.clone(
                 title=name,
