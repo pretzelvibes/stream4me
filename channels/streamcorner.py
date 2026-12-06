@@ -133,6 +133,11 @@ _FALLBACK_HOSTS = [
 
 _HOSTS_TTL = 6 * 3600
 _LIST_TTL = 10 * 60
+# Le liste della Home cambiano molto meno spesso di quanto serva per lo stato
+# live: quest'ultimo viene ricalcolato dagli orari a ogni apertura del menu.
+# Una cache piu' lunga evita di ripagare la decifratura WASM ogni 10 minuti,
+# soprattutto sui dispositivi lenti.
+_HOME_LIST_TTL = 30 * 60
 _FAIL_TTL = 120
 _HOSTS_CACHE = {'ts': 0.0, 'hosts': []}
 _LIST_CACHE = {'ts': 0.0, 'data': None}
@@ -529,8 +534,10 @@ def _provider(provider, item_id=None, refresh_hosts=False):
     cache_name = 'list_' + str(provider) if is_list else None
     if cache_name and not refresh_hosts:
         # Lista gia' decifrata da una invocazione precedente: nessuna rete,
-        # nessuna decifratura WASM.
-        cached = _cache_read(cache_name, _LIST_TTL)
+        # nessuna decifratura WASM. Le liste Home durano piu' a lungo perche'
+        # lo stato live viene comunque ricalcolato dagli orari.
+        ttl = _HOME_LIST_TTL if provider in _HOME_PROVIDERS else _LIST_TTL
+        cached = _cache_read(cache_name, ttl)
         if cached is not None:
             return cached
 
@@ -551,6 +558,11 @@ def _provider(provider, item_id=None, refresh_hosts=False):
     if not refresh_hosts and now - _FAIL_CACHE['ts'] < _FAIL_TTL:
         # Il servizio era gia' irraggiungibile poco fa: non tempestare gli host.
         logger.info('streamcorner: servizio in errore, salto il tentativo')
+        if cache_name:
+            stale = _cache_read(cache_name, 0)
+            if stale is not None:
+                logger.info('streamcorner: provider %s: uso cache scaduta' % provider)
+                return stale
         return None
 
     def _try(data_hosts):
@@ -574,9 +586,18 @@ def _provider(provider, item_id=None, refresh_hosts=False):
         parsed = _try([h for h in _hosts(True) if h not in hosts[:2]][:2])
     if parsed is None:
         _FAIL_CACHE['ts'] = time.time()
+        if cache_name:
+            stale = _cache_read(cache_name, 0)
+            if stale is not None:
+                logger.info('streamcorner: provider %s: uso cache scaduta' % provider)
+                return stale
         logger.error('streamcorner: provider %s non disponibile' % provider)
-    elif cache_name:
-        _cache_write(cache_name, parsed)
+    else:
+        # Solo una risposta fresca azzera lo stato di errore: una cache
+        # scaduta non deve far ritentare la rete a ogni apertura del menu.
+        _FAIL_CACHE['ts'] = 0
+        if cache_name:
+            _cache_write(cache_name, parsed)
     return parsed
 
 
@@ -587,7 +608,6 @@ def _channel_list():
 
     data = _provider('channels')
     if data is not None:
-        _FAIL_CACHE['ts'] = 0
         _LIST_CACHE['data'] = data
         _LIST_CACHE['ts'] = now
     return data
@@ -601,7 +621,6 @@ def _extra_list():
 
     data = _provider('extra')
     if data is not None:
-        _FAIL_CACHE['ts'] = 0
         _EXTRA_CACHE['data'] = data
         _EXTRA_CACHE['ts'] = now
     return data
@@ -876,7 +895,7 @@ def _events_match(one, two):
 def _home_list():
     """Liste grezze dei provider della Home, lette in parallelo."""
     now = time.time()
-    if _HOME_CACHE['data'] is not None and now - _HOME_CACHE['ts'] < _LIST_TTL:
+    if _HOME_CACHE['data'] is not None and now - _HOME_CACHE['ts'] < _HOME_LIST_TTL:
         return _HOME_CACHE['data']
 
     # Una sola lettura degli host: evita che i thread facciano discovery
@@ -897,7 +916,6 @@ def _home_list():
                 data[provider] = entries
 
     if data:
-        _FAIL_CACHE['ts'] = 0
         _HOME_CACHE['data'] = data
         _HOME_CACHE['ts'] = now
         return data
@@ -1029,8 +1047,14 @@ def _merge_event(target, event):
             target['sources'].append(source)
 
 
-def _home_events():
-    """Eventi sportivi Home, arricchiti con le sorgenti della scheda Extra."""
+def _home_events(include_ended=False):
+    """Eventi sportivi Home, arricchiti con le sorgenti della scheda Extra.
+
+    Gli eventi gia' finiti vengono scartati prima del merge: i menu usano solo
+    live e in programma, e su hardware lento il confronto O(n^2) tra tutti gli
+    eventi della giornata si sente. Un evento finito non puo' diventare live
+    unendolo a un duplicato di un altro provider.
+    """
     data = _home_list()
     if not data:
         return None
@@ -1043,6 +1067,8 @@ def _home_events():
                 continue
             event = _home_event(entry, provider, now)
             if event is None:
+                continue
+            if not include_ended and event.get('status') == 'ended':
                 continue
             target = None
             for candidate in merged:
