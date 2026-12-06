@@ -1278,14 +1278,15 @@ _JS_ONLY_EMBED_HOSTS = (
 # host non vanno piu' nascosti.
 _IMAGE_HLS_HOSTS = ()
 
-# Embed che si risolvono ma il cui CDN (candyshop.st / edgestream3.pro)
-# risponde 403 alla rete dell'utente: la sorgente arriverebbe a Kodi come URL
-# non riproducibile. Se il CDN torna disponibile basta svuotare questa lista.
+# Embed che non portano a un flusso riproducibile: 104game non espone alcun
+# media, streamec risolve verso edgestream3.pro che risponde 403 a ogni
+# richiesta. candyshop/embedme non sono piu' qui: il 403 era causato dal token
+# di scadenza (\u0026e=...) perso in fase di parsing, ora gestito da
+# _decode_js_escapes(). Se edgestream3 torna disponibile basta togliere
+# l'host da questa lista.
 _CDN_BLOCKED_HOSTS = (
     '104game.click',
-    'embedme.st',
     'streamec.st',
-    'candyshop.st',
     'edgestream3.pro',
 )
 
@@ -1602,21 +1603,47 @@ def _decode_playback_url(html):
     return media if _is_url(media) else ''
 
 
+_UNICODE_ESCAPE_RE = re.compile(r'\\u([0-9a-fA-F]{4})')
+
+
+def _unicode_escape(match):
+    """Converte una sequenza \\uXXXX nel carattere corrispondente."""
+    code = int(match.group(1), 16)
+    if 0xD800 <= code <= 0xDFFF:
+        return match.group(0)
+    return chr(code)
+
+
+def _decode_js_escapes(text):
+    """Ripristina gli escape JS/JSON usati dentro gli URL firmati.
+
+    Alcuni player scrivono il token come "\\u0026e=..." (cioe' "&e=..."):
+    senza questa decodifica la regex dell'URL si ferma al backslash, la
+    scadenza sparisce e il CDN risponde 403. Gestiamo anche "\\/" e "&amp;".
+    """
+    if not text:
+        return ''
+    text = _UNICODE_ESCAPE_RE.sub(_unicode_escape, text)
+    return text.replace('\\/', '/').replace('&amp;', '&')
+
+
 def _find_media_in_html(html, base_url):
     """Cerca un URL media (m3u8/mpd/ts/mp4) dentro una pagina."""
+    html = _decode_js_escapes(html)
+
     for match in _JSON_SOURCE_RE.finditer(html):
-        value = match.group(1).replace('\\/', '/')
+        value = match.group(1)
         if _looks_media(value):
             return urljoin(base_url, value)
 
     for match in _JS_SOURCE_RE.finditer(html):
-        value = match.group(1).replace('\\/', '/')
+        value = match.group(1)
         if _looks_media(value):
             return urljoin(base_url, value)
 
     match = _MEDIA_URL_RE.search(html)
     if match:
-        return match.group(0).replace('\\/', '/')
+        return match.group(0)
     return ''
 
 
