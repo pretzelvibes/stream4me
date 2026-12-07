@@ -851,6 +851,66 @@ def activate_debug(item):
         platformtools.dialog_notification(config.get_localized_string(707430), config.get_localized_string(707432))
 
 
+_UPLOAD_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+              'AppleWebKit/537.36 (KHTML, like Gecko) '
+              'Chrome/157.0.0.0 Safari/537.36')
+
+# Host per file grandi. Catbox/litterbox usano il campo multipart
+# "fileToUpload", che httptools.downloadpage non supporta (campo fisso
+# "file"): per questo li carichiamo con requests.
+_LARGE_PASTE_SERVICES = (
+    ('catbox', 'https://catbox.moe/user/api.php',
+     {'reqtype': 'fileupload'}, 'https://files.catbox.moe/'),
+    ('litterbox', 'https://litterbox.catbox.moe/resources/internals/api.php',
+     {'reqtype': 'fileupload', 'time': '72h'}, 'https://litter.catbox.moe/'),
+)
+
+
+def _upload_log_pastesdev(log_data, requests_module, timeout=90):
+    """Carica il log come testo su pastes.dev. Restituisce l'URL o ''."""
+    import traceback
+
+    try:
+        data = log_data.encode('utf-8') if isinstance(log_data, str) else log_data
+        resp = requests_module.post(
+            'https://api.pastes.dev/post', data=data,
+            headers={'User-Agent': _UPLOAD_UA, 'Content-Type': 'text/plain'},
+            timeout=timeout)
+        if resp.status_code < 300:
+            key = (resp.json() or {}).get('key')
+            if key:
+                return 'https://api.pastes.dev/%s' % key
+        logger.error('pastes.dev upload failed: HTTP %s %r' % (
+            resp.status_code, (resp.text or '')[:200]))
+    except Exception:
+        logger.error('pastes.dev upload failed: ' + traceback.format_exc())
+    return ''
+
+
+def _upload_log_large(log_path, log_name, requests_module, timeout=120):
+    """Carica il file di log su un host per file grandi (catbox/litterbox)."""
+    import traceback
+
+    headers = {'User-Agent': _UPLOAD_UA, 'Accept': '*/*'}
+    for name, url, extra, prefix in _LARGE_PASTE_SERVICES:
+        try:
+            with open(log_path, 'rb') as fh:
+                resp = requests_module.post(
+                    url, data=extra,
+                    files={'fileToUpload': (log_name, fh, 'text/plain')},
+                    headers=headers, timeout=timeout)
+            text = (resp.text or '').strip()
+            if resp.status_code == 200 and text.startswith(prefix):
+                logger.info('%s upload OK: %s' % (name, text))
+                return text
+            logger.error('%s upload failed: HTTP %s %r' % (
+                name, resp.status_code, text[:200]))
+        except Exception:
+            logger.error('%s upload failed: %s' % (
+                name, traceback.format_exc()))
+    return ''
+
+
 def report_send(item, description='', fatal=False):
     import xbmc
     import random
@@ -869,61 +929,32 @@ def report_send(item, description='', fatal=False):
     from core import jsontools, httptools, scrapertools
     from platformcode import envtal
 
-    # This function performs the LOG upload operation. The file size is of great importance because
-    # Free pastebin services have limitations, sometimes very low.
-    # There is an ervice, File.io, that allows direct upload of "binary files" through the "request" function
-    # This dramatically increases the ability to send the log, well above what is needed.
-    # Therefore it is necessary to have a list of "pastebin" services that can perform the upload operation,
-    # either by available capacity or by availability.
-    # In order to use the "pastebin" servers with a common code, a dictionary has been created with the servers
-    # and their characteristics. In each entry the peculiarities of each server are collected, both to form
-    # the request with POST as for the way to receive the upload code in the response (json, header, regex
-    # in data, ...).
-    # Starting this method randomizes the list of "pastebin" servers to prevent all users from doing
-    # uploads against the same server and may cause overloads.
-    # The log file is read and its size is compared with the server capacity (parameter 10 of each entry
-    # (starting from 0), expressed in MB, until a qualified one is found. If the upload fails, it continues trying
-    # with the following servers that have the required capacity.
-    # If no available server is found, the user is asked to try again later, or to upload the log.
-    # directly on the forum. If it is a size problem, you are asked to reset Kodi and redo the fault, to
-    # that the LOG is smaller.
-
+    # Upload del log: i pastebin gratuiti hanno limiti piccoli e cambiano
+    # spesso. Per i log grandi proviamo prima host pensati per file interi
+    # (catbox 200 MB, litterbox 1 GB) e pastes.dev (testo, almeno 5 MB);
+    # la tabella sottostante resta come fallback per i log piccoli.
+    # Il log viene confrontato con la capacità dichiarata (parametro 10,
+    # in MB). Per i servizi form il server misura il body URL-encoded, non
+    # il file: il controllo usa la dimensione reale del payload.
     pastebin_list = {
-        'hastebin': ('1', 'https://hastebin.com/', 'documents', 'random', '', '',
-                    'data', 'json', 'key', '', '0.29', '10', True, 'raw/', '', ''),
-        'dpaste': ('1', 'http://dpaste.com/', 'api/v2/', 'random', 'content=',
+        'dpaste': ('1', 'https://dpaste.com/', 'api/v2/', 'random', 'content=',
                     '&syntax=text&title=%s&poster=alfa&expiry_days=7',
-                    'headers', '', '', 'location', '0.23', '15', True, '', '.txt', ''),
-        'ghostbin': ('1', 'https://ghostbin.com/', 'paste/new', 'random', 'lang=text&text=',
-                    '&expire=2d&password=&title=%s',
-                    'data', 'regex', '<title>(.*?)\s*-\s*Ghostbin<\/title>', '',
-                    '0.49', '15', False, 'paste/', '', ''),
+                    'headers', '', '', 'location', '0.19', '15', True, '', '.txt', ''),
         'write.as': ('1', 'https://write.as/', 'api/posts', 'random', 'body=', '&title=%s',
-                    'data', 'json', 'data', 'id', '0.018', '15', True, '', '', ''),
-        'oneclickpaste': ('1', 'http://oneclickpaste.com/', 'index.php', 'random', 'paste_data=',
-                    '&title=%s&format=text&paste_expire_date=1W&visibility=0&pass=&submit=Submit',
-                    'data', 'regex', '<a class="btn btn-primary" href="[^"]+\/(\d+\/)">\s*View\s*Paste\s*<\/a>',
-                    '', '0.060', '5', True, '', '', ''),
+                    'data', 'json', 'data', 'id', '0.045', '15', True, '', '', ''),
         'bpaste': ('1', 'https://bpa.st/', '', 'random', 'code=', '&lexer=text&expiry=1week',
-                    'data', 'regex', 'View\s*<a\s*href="[^*]+/(.*?)">raw<\/a>', '',
-                    '0.79', '15', True, 'raw/', '', ''),
-        'dumpz': ('0', 'http://dumpz.org/', 'api/dump', 'random', 'code=', '&lexer=text&comment=%s&password=',
-                    'headers', '', '', 'location', '0.99', '15', False, '', '', ''),
-        'file.io': ('1', 'https://file.io/', '', 'random', '', 'expires=1w',
-                    'requests', 'json', 'key', '', '99.0', '30', False, '', '', ''),
-        'uploadfiles': ('0', 'https://up.ufile.io/v1/upload', '', 'random', '', '',
-                    'curl', 'json', 'url', '', '99.0', '30', False, None, '', {'Referer': 'https://ufile.io/'})
-        # 'anonfiles': ('1', 'https://api.anonfiles.com/upload', 'upload', 'random', '', '',
-        #             'requests', 'json', 'data', 'file,url,short', '99.0', '30', False, None, '', '')
-                     }
-    pastebin_list_last = ['hastebin', 'ghostbin', 'file.io']            # We leave these services the last
-    pastebin_one_use = ['file.io']                                      # Single-use servers and deletes
+                    'data', 'regex', r'View\s*<a\s*href="[^*]+/(.*?)">raw<\/a>', '',
+                    '0.14', '15', True, 'raw/', '', ''),
+    }
+    pastebin_list_last = ['bpaste', 'write.as']     # write.as è rate-limited: ultimo
+    pastebin_one_use = []                           # nessun servizio monouso
     pastebin_dir = []
     paste_file = {}
     paste_params = ()
     paste_post = ''
     status = False
     msg = config.get_localized_string(707424)
+    item.one_use = False
 
     # DEBUG = ON is verified, if it is not it is rejected and the user is asked to activate it and reproduce the fault
     if not config.get_setting('debug'):
@@ -959,6 +990,24 @@ def report_send(item, description='', fatal=False):
     # if description:
     #     log_data = '%s\n%s\n\n%s' %(log_title, description, log_data)
 
+    # Prima dei pastebin piccoli: host per file grandi. httptools invia
+    # sempre il campo multipart "file", mentre catbox/litterbox richiedono
+    # "fileToUpload" e pastes.dev vuole il corpo raw. Usiamo requests.
+    if requests_status:
+        item.one_use = False
+        log_name = 'LOG%d.log' % random.randrange(1, 999999999)
+        report_url = ''
+        if log_size <= 5:
+            report_url = _upload_log_pastesdev(log_data, requests)
+        if not report_url:
+            report_url = _upload_log_large(log_path, log_name, requests)
+        if report_url:
+            item.url = report_url
+            logger.info('Report created: ' + str(item.url))
+            item.action = 'report_menu'
+            platformtools.itemlist_update(item, True)
+            return
+
     # Server names "patebin" are scrambled
     for label_a, value_a in list(pastebin_list.items()):
         if label_a not in pastebin_list_last:
@@ -966,8 +1015,9 @@ def report_send(item, description='', fatal=False):
     random.shuffle(pastebin_dir)
     pastebin_dir.extend(pastebin_list_last)                             # We leave these services the last
 
-    # pastebin_dir = ['file.io']                                      # For testing a service
+    # pastebin_dir = ['bpaste']                                       # For testing a service
     #log_data = 'TEST FOR SERVICE TESTS'
+    log_encoded_mb = None
 
     # The list of "pastebin" servers is scrolled to locate an active one, with capacity and availability
     for paste_name in pastebin_dir:
@@ -989,7 +1039,16 @@ def report_send(item, description='', fatal=False):
         paste_url = pastebin_list[paste_name][9]                        # Primary label for HEADER and sec. for JSON
         paste_file_size = float(pastebin_list[paste_name][10])          # Server capacity in MB
         if paste_file_size > 0:                                         # If it is 0, the capacity is unlimited
-            if log_size > paste_file_size:                              # Capacity and size verification
+            effective_size = log_size
+            if paste_type in ('data', 'headers') and log_size <= 5:
+                # Il server misura il body URL-encoded: newline -> %0A, ecc.
+                if log_encoded_mb is None:
+                    try:
+                        log_encoded_mb = len(urllib.quote_plus(log_data)) / (1024.0 * 1024.0)
+                    except Exception:
+                        log_encoded_mb = log_size
+                effective_size = log_encoded_mb
+            if effective_size > paste_file_size:                        # Capacity and size verification
                 msg = config.get_localized_string(60334)
                 continue
         paste_timeout = int(pastebin_list[paste_name][11])              # Timeout for the server
