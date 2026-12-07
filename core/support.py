@@ -203,7 +203,10 @@ def scrapeLang(scraped, lang, longtitle):
 def cleantitle(title):
     cleantitle = ''
     if title:
-        if type(title) != str: title.decode('UTF-8')
+        if isinstance(title, bytes):
+            title = title.decode('utf-8', 'ignore')
+        elif not isinstance(title, str):
+            title = str(title)
         title = scrapertools.unescape(title)
         title = scrapertools.decodeHtmlentities(title)
         cleantitle = title.replace('"', "'").replace('×', 'x').replace('–', '-').strip().strip('-').strip()

@@ -63,7 +63,7 @@ def get_video_url(page_url, premium=False, user="", password="", video_password=
         return get_enlaces(data)
     else:
         if "error" in data:
-            msg = data["error"].decode("utf-8", "ignore")
+            msg = str(data["error"])
             msg = msg.replace("hoster_unavailable", "Servidor no disponible") \
                 .replace("unavailable_file", "Archivo no disponible") \
                 .replace("hoster_not_free", "Servidor no gratuito") \

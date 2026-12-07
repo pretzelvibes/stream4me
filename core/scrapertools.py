@@ -441,15 +441,10 @@ def get_sha1(cadena):
 
 
 def get_md5(cadena):
-    try:
-        import hashlib
-        devuelve = hashlib.md5(cadena).hexdigest()
-    except:
-        import md5
-        import binascii
-        devuelve = binascii.hexlify(md5.new(cadena).digest())
-
-    return devuelve
+    import hashlib
+    if isinstance(cadena, str):
+        cadena = cadena.encode('utf-8')
+    return hashlib.md5(cadena).hexdigest()
 
 
 def title_unify(title):

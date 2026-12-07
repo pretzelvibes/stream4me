@@ -19,13 +19,14 @@ def get_video_url(page_url, premium=False, user="", password="", video_password=
         extension = "mp4 [alldebrid]"
         video_urls.append([extension, link])
     else:
-        try:
-            server_error = "Alldebrid: " + data["error"].decode("utf-8", "ignore")
-            server_error = server_error.replace("This link isn't available on the hoster website.",
-                                                "Enlace no disponible en el servidor de descarga") \
-                .replace("Hoster unsupported or under maintenance.",
-                         "Servidor no soportado o en mantenimiento")
-        except:
+        error = scrapertools.find_single_match(dd2, 'error":"([^"]+)')
+        if error:
+            server_error = ("Alldebrid: " + error).replace(
+                "This link isn't available on the hoster website.",
+                "Enlace no disponible en el servidor de descarga").replace(
+                "Hoster unsupported or under maintenance.",
+                "Servidor no soportado o en mantenimiento")
+        else:
             server_error = "Alldebrid: Error en el usuario/password o en la web"
         video_urls.append([server_error, ''])
     return video_urls

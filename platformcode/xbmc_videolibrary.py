@@ -455,8 +455,8 @@ def mark_content_as_watched_on_addon(path):
         elif playCount >= 1:
             playCount_final = 1
 
-        elif isinstance(title_plain, bytes):
-            title_plain = title_plain.decode('utf-8')
+        if isinstance(title_plain, bytes):
+            title_plain = title_plain.decode('utf-8', 'ignore')
         item.library_playcounts.update({title_plain: playCount_final})  # update the .nfo playCount
 
     if item.infoLabels['mediatype'] == "tvshow":                        # We update the Season and Series playCounts

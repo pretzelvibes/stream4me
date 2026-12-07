@@ -495,7 +495,7 @@ def group_by_content(list_result_canal):
         # Remove tildes and other special characters for the key
         import unicodedata
         try:
-            new_key = i.title.lower().strip().decode("UTF-8")
+            new_key = i.title.lower().strip()
             new_key = ''.join((c for c in unicodedata.normalize('NFD', new_key) if unicodedata.category(c) != 'Mn'))
 
         except:

@@ -668,7 +668,7 @@ def downloadIfNotModifiedSince(url, timestamp):
     logger.info("Formatted date= %s" % fecha_formateada)
 
     # Check if it has changed
-    inicio = time.clock()
+    inicio = time.time()
     req = urllib.request.Request(url)
     req.add_header('If-Modified-Since', fecha_formateada)
     req.add_header('User-Agent', 'Mozilla/5.0 (Macintosh; U; Intel Mac OS X 10.6; es-ES; rv:1.9.2.12) Gecko/20101026 Firefox/3.6.12')
@@ -696,7 +696,7 @@ def downloadIfNotModifiedSince(url, timestamp):
                 logger.error("%s" % line)
         data = ""
 
-    fin = time.clock()
+    fin = time.time()
     logger.info("Downloaded in %d seconds " % (fin - inicio + 1))
 
     return updated, data

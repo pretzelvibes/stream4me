@@ -1302,7 +1302,7 @@ def handle_wait(time_to_wait, title, text):
     espera = dialog_progress(' ' + title, "")
 
     secs = 0
-    increment = 100 // time_to_wait
+    increment = int(100 / time_to_wait)
 
     cancelled = False
     while secs < time_to_wait:
