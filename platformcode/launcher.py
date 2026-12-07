@@ -8,7 +8,7 @@ from core.item import Item
 from core import filetools
 from platformcode import config, logger, platformtools
 from platformcode.logger import WebErrorException
-import urllib.parse as urllib
+import urllib.parse
 
 def start():
     '''

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import sys
 
-import urllib.parse as urllib
+import urllib.parse
 
 import ast
 import xbmc
