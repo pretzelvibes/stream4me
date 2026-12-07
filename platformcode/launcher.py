@@ -433,7 +433,11 @@ def actions(item):
                     trakt_tools.ask_install_script()
             itemlist = trakt_tools.trakt_check(itemlist)
         else:
-            config.set_setting('install_trakt', True)
+            # Evita di riscrivere (e far scattare onSettingsChanged nel
+            # service) a ogni singola navigazione quando il valore e' gia'
+            # quello voluto.
+            if not config.get_setting('install_trakt'):
+                config.set_setting('install_trakt', True)
 
         if item.action in ['check'] and len([s for s in itemlist if s.server]) > 0:
             findvideos(item, itemlist)
