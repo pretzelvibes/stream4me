@@ -9,20 +9,17 @@ import calendar
 import os
 import re
 import socket
-import struct
 import sys
 import threading
 import time
-import zlib
 from collections import OrderedDict, deque
 from datetime import datetime, timedelta
-from io import BytesIO
 
 
 import http.server as http_server
 import socketserver
 from urllib.parse import parse_qs, quote, urljoin, urlparse
-from core import support, httptools
+from core import httptools, pngsegment, support
 from platformcode import logger
 
 try:
@@ -123,8 +120,6 @@ def _site_url(url):
     return url
 
 
-def _byte(buf, index):
-    return buf[index]
 # ============================================================
 # HTTP (sessioni riutilizzate per thread: meno handshake TLS)
 # ============================================================
@@ -1081,216 +1076,14 @@ def _resolve_stream(stream_url):
 # Decodifica dei segmenti PNG -> MPEG-TS
 # ============================================================
 
-# Se sul dispositivo è disponibile Pillow (C) lo usiamo: la decodifica PNG
-# passa da ~0.5s a pochi millisecondi. Altrimenti usiamo il decoder interno.
-_PIL_IMAGE = None
-_PIL_CHECKED = False
-
-
-def _pil_image():
-    global _PIL_IMAGE, _PIL_CHECKED
-    if not _PIL_CHECKED:
-        _PIL_CHECKED = True
-        try:
-            from PIL import Image
-            _PIL_IMAGE = Image
-        except Exception:
-            _PIL_IMAGE = None
-    return _PIL_IMAGE
-
-
-def _pil_payload(Image, data):
-    image = Image.open(BytesIO(data))
-    try:
-        tobytes = getattr(image, 'tobytes', None)
-        if tobytes is None:
-            tobytes = image.tostring
-        return tobytes()
-    finally:
-        try:
-            image.close()
-        except Exception:
-            pass
-
-
-def _unfilter_png(data, width, height, bpp):
-    """Annulla i filtri PNG riga per riga (solo Python: niente dipendenze)."""
-    stride = width * bpp
-    output = bytearray(height * stride)
-    previous = None
-    position = 0
-    rng = range
-
-    for row_index in rng(height):
-        filter_type = _byte(data, position)
-        position += 1
-        row = bytearray(data[position:position + stride])
-        position += stride
-        offset = row_index * stride
-
-        if filter_type == 0:
-            output[offset:offset + stride] = row
-            previous = row
-
-        elif filter_type == 1:
-            dest = row
-            for index in rng(bpp, stride):
-                dest[index] = (dest[index] + dest[index - bpp]) & 255
-            output[offset:offset + stride] = dest
-            previous = dest
-
-        elif filter_type == 2:
-            dest = row
-            if previous is not None:
-                dest = bytearray(
-                    (value + up) & 255 for value, up in zip(dest, previous)
-                )
-            output[offset:offset + stride] = dest
-            previous = dest
-
-        elif filter_type == 3:
-            dest = row
-            if previous is None:
-                previous = bytearray(stride)
-            for index in rng(min(bpp, stride)):
-                dest[index] = (dest[index] + (previous[index] >> 1)) & 255
-            for index in rng(bpp, stride):
-                dest[index] = (
-                    dest[index] + ((dest[index - bpp] + previous[index]) >> 1)
-                ) & 255
-            output[offset:offset + stride] = dest
-            previous = dest
-
-        elif filter_type == 4:
-            dest = row
-            if previous is None:
-                previous = bytearray(stride)
-            for index in rng(min(bpp, stride)):
-                dest[index] = (dest[index] + previous[index]) & 255
-            for index in rng(bpp, stride):
-                left = dest[index - bpp]
-                up = previous[index]
-                up_left = previous[index - bpp]
-                estimate = left + up - up_left
-                dist_left = abs(estimate - left)
-                dist_up = abs(estimate - up)
-                dist_up_left = abs(estimate - up_left)
-                if dist_left <= dist_up and dist_left <= dist_up_left:
-                    predictor = left
-                elif dist_up <= dist_up_left:
-                    predictor = up
-                else:
-                    predictor = up_left
-                dest[index] = (dest[index] + predictor) & 255
-            output[offset:offset + stride] = dest
-            previous = dest
-
-        else:
-            raise ValueError('filtro PNG non supportato: %d' % filter_type)
-
-    return bytes(output)
+# Il decoder vero e' in core/pngsegment.py, condiviso con StreamCorner.
+# Quando Pillow e' disponibile (addon di sistema script.module.pil su Android,
+# site-packages su Windows/Linux) la decodifica e' in C e dura pochi ms; il
+# fallback Python resta per le build che non includono Pillow.
 
 
 def decode_segment(data):
-    """Converte un segmento PNG (KWP1) in MPEG-TS; se non è PNG lo lascia com'è."""
-    if data[:4] != b'\x89PNG':
-        return data
-
-    position = 8
-    width = height = bit_depth = color_type = interlace = 0
-    kwln = -1
-    idat = []
-
-    while position + 12 <= len(data):
-        length = struct.unpack('>I', data[position:position + 4])[0]
-        chunk_type = data[position + 4:position + 8]
-        start = position + 8
-        end = start + length
-
-        if chunk_type == b'IHDR':
-            width, height, bit_depth, color_type = struct.unpack(
-                '>IIBB', data[start:start + 10]
-            )
-            interlace = _byte(data, start + 12)
-        elif chunk_type == b'kwLn' and length == 4:
-            kwln = struct.unpack('>I', data[start:start + 4])[0]
-        elif chunk_type == b'IDAT':
-            idat.append(data[start:end])
-        elif chunk_type == b'IEND':
-            break
-
-        position = end + 4
-
-    if bit_depth != 8 or interlace != 0:
-        return data
-
-    bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
-    if not bpp:
-        return data
-
-    payload = None
-    Image = _pil_image()
-    if Image is not None:
-        try:
-            payload = _pil_payload(Image, data)
-            if not isinstance(payload, (bytes, bytearray)):
-                payload = None
-        except Exception as exc:
-            logger.info('timstreams: Pillow non utilizzabile (%s), uso decoder interno' % exc)
-            payload = None
-
-    if payload is None:
-        try:
-            filtered = zlib.decompress(b''.join(idat))
-        except Exception as exc:
-            logger.error('timstreams PNG zlib: %s' % exc)
-            return data
-
-        try:
-            payload = _unfilter_png(filtered, width, height, bpp)
-        except Exception as exc:
-            logger.error('timstreams PNG unfilter: %s' % exc)
-            return data
-
-    if color_type in (4, 6):
-        keep = 1 if color_type == 4 else 3
-        if keep == 1:
-            # Scala di grigi + alpha: teniamo solo la luminanza.
-            payload = payload[0::2]
-        else:
-            # RGBA -> RGB, togliendo il canale alpha con slicing (C-level).
-            try:
-                stripped = bytearray((len(payload) // bpp) * keep)
-                stripped[0::3] = payload[0::4]
-                stripped[1::3] = payload[1::4]
-                stripped[2::3] = payload[2::4]
-                payload = bytes(stripped)
-            except (TypeError, ValueError):
-                # Fallback per interpreti che non supportano gli slice estesi
-                # sulle bytearray: molto più lento ma sempre corretto.
-                payload = bytes().join(
-                    payload[index:index + keep]
-                    for index in range(0, len(payload), bpp)
-                )
-
-    if 0 <= kwln <= len(payload):
-        payload = payload[:kwln]
-
-    if len(payload) >= 4 and payload[:4] == b'KWP1':
-        data_length = struct.unpack('>I', payload[4:8])[0]
-        if 8 + data_length <= len(payload):
-            payload = payload[8:8 + data_length]
-    elif payload and _byte(payload, 0) == 0x47:
-        end = (len(payload) // 188) * 188
-        while end >= 376 and (
-            _byte(payload, end - 188) != 0x47
-            or _byte(payload, end - 376) != 0x47
-        ):
-            end -= 188
-        if end > 0:
-            payload = payload[:end]
-
-    return payload
+    return pngsegment.decode_segment(data)
 
 
 # ============================================================
@@ -2209,6 +2002,8 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
             thread.daemon = True
             thread.start()
             logger.info('timstreams proxy avviato su 127.0.0.1:%d' % _PROXY['port'])
+            logger.info('timstreams: decodifica PNG con %s'
+                        % pngsegment.backend())
 
         return _PROXY['port'], _PROXY['sid']
 

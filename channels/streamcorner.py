@@ -2121,6 +2121,8 @@ def _start_image_proxy(media_url, referer, origin):
             thread.start()
             logger.info('streamcorner proxy avviato su 127.0.0.1:%d'
                         % _PROXY['port'])
+            logger.info('streamcorner: decodifica PNG con %s'
+                        % pngsegment.backend())
 
         port = _PROXY['port']
         sid = _PROXY['sid']

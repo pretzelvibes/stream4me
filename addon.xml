@@ -5,6 +5,11 @@
     <import addon="metadata.themoviedb.org" optional="true"/>
     <import addon="metadata.tvshows.themoviedb.org" optional="true"/>
     <!-- <import addon="metadata.tvdb.com"/> -->
+    <!-- Pillow: su Windows/Linux e' in system/python/.../site-packages, su
+         Android arriva da questo addon di sistema. Dichiararlo aggiunge la
+         sua cartella lib a sys.path, cosi' la decodifica PNG dei segmenti
+         (TimStreams/StreamCorner) usa il codice C invece del fallback Python. -->
+    <import addon="script.module.pil" optional="true"/>
     <import addon="script.module.web-pdb" />
   </requires>
   <extension point="xbmc.python.pluginsource" library="default.py">

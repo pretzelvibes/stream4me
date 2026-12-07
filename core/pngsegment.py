@@ -41,6 +41,11 @@ def _pil_image():
     return _PIL_IMAGE
 
 
+def backend():
+    """Nome del decoder usato ("pillow" o "python"). Utile nei log."""
+    return 'pillow' if _pil_image() is not None else 'python'
+
+
 def _pil_payload(Image, data):
     image = Image.open(BytesIO(data))
     try:
