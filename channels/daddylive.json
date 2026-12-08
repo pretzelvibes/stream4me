@@ -1,0 +1,12 @@
+{
+    "id": "daddylive",
+    "name": "DaddyLive",
+    "active": true,
+    "language": ["*"],
+    "thumbnail": "https://thedaddy.li/assets/logos/logo.png",
+    "banner": "https://thedaddy.li/assets/logos/logo.png",
+    "categories": ["live"],
+    "not_active": ["include_in_newest"],
+    "settings": [],
+    "tiny": true
+}
