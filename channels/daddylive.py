@@ -66,6 +66,21 @@ _TAG_RE = re.compile(r'<[^>]+>')
 
 _GROUP_LABELS = {'#': '#', '0-9': '0-9', '?': 'Altri'}
 
+# Canali italiani: il sito etichetta quasi tutti con "Italy"/"Italia", ma
+# riconosciamo anche i nomi dei broadcaster italiani inequivocabili, così la
+# cartella continua a funzionare se in futuro cambiano il suffisso.
+_ITALIAN_RE = re.compile(
+    r'\b(?:italy|italia|italian)\b'
+    r'|\brai\b'
+    r'|\bmediaset\b'
+    r'|\bla7'
+    r'|\bsportitalia\b'
+    r'|\btv\s*2000\b'
+    r'|\b7\s*gold\b'
+    r'|\bdazn\s+zona\b',
+    re.I
+)
+
 
 # ============================================================
 # HTTP
@@ -123,6 +138,10 @@ def _clean_text(value):
     value = html_unescape(value or '')
     value = _TAG_RE.sub(' ', value)
     return re.sub(r'\s+', ' ', value).strip()
+
+
+def _is_italian(title, attr_title=''):
+    return bool(_ITALIAN_RE.search('%s %s' % (title or '', attr_title or '')))
 
 
 def _group_for(letter):
@@ -187,6 +206,7 @@ def _parse_channels(html):
             'attr_title': attr_title,
             'letter': letter,
             'group': group,
+            'italian': _is_italian(title, attr_title),
             'search': ('%s %s' % (title, attr_title)).lower()
         })
         counts[group] = counts.get(group, 0) + 1
@@ -244,9 +264,30 @@ def _channel_item(item, channel):
 
 @support.menu
 def mainlist(item):
-    top = [('Canali 24/7', ['', 'letters'])]
+    top = [
+        ('Canali Italiani 24/7', ['', 'italian']),
+        ('Tutti i canali 24/7 (A-Z)', ['', 'letters'])
+    ]
     search = ''
     return locals()
+
+
+def italian(item):
+    logger.debug()
+    try:
+        all_channels, _groups = _fetch_channels()
+    except Exception as exc:
+        logger.error('daddylive: elenco canali non disponibile (%s)' % exc)
+        platformtools.dialog_ok('DaddyLive',
+                                'Elenco canali non disponibile. Riprova più tardi.')
+        return []
+
+    selected = [channel for channel in all_channels if channel.get('italian')]
+    if not selected:
+        platformtools.dialog_ok('DaddyLive',
+                                'Nessun canale italiano disponibile al momento.')
+        return []
+    return [_channel_item(item, channel) for channel in selected]
 
 
 def letters(item):
