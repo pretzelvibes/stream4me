@@ -3,13 +3,21 @@
 # Canale per DaddyLive - canali 24/7
 # ------------------------------------------------------------
 #
-# Fase 1: solo i canali 24/7 di https://thedaddy.li/24-7-channels.php.
-# Gli eventi live non sono ancora gestiti.
+# Due sezioni:
+#  - canali 24/7 di https://thedaddy.li/24-7-channels.php;
+#  - eventi live del giorno, letti dal calendario della home, più gli eventi
+#    PPV in evidenza dello slider. Il calendario è HTML puro, senza API JSON:
+#    i vari /schedule-api.php?source=... restituiscono al più un frammento
+#    HTML con la stessa struttura, spesso vuoto.
 #
-# La pagina /hub/stream-<id>.php contiene un iframe verso xstream.st che
+# Ogni evento espone i canali che lo trasmettono come link /watch.php?id=<id>;
+# sono gli stessi id dei canali 24/7, quindi la risoluzione è identica.
+#
+# La pagina /watch/stream-<id>.php contiene un iframe verso xstream.st che
 # espone direttamente 5 playlist HLS candyshop senza passare dal widget
-# Turnstile di dembed. I segmenti candyshop sono normali MPEG-TS (a volte
-# con estensione .js) e non richiedono Referer.
+# Turnstile di dembed (che invece è usato da /stream/, /hub/ e altre varianti).
+# I segmenti candyshop sono normali MPEG-TS (a volte con estensione .js) e
+# non richiedono Referer.
 #
 # Il proxy locale serve playlist e segmenti: candyshop rifiuta con 403
 # qualunque richiesta che contenga un header Referer, e il player ne invia
@@ -46,6 +54,8 @@ if requests is not None:
 
 host = support.config.get_channel_url().rstrip('/')
 LIST_URL = host + '/24-7-channels.php'
+SCHEDULE_URL = host + '/index.php'
+PLAYER_URL = host + '/watch/stream-%s.php'
 XSTREAM_URL = 'https://xstream.st/dady.php?stream=DADY%s'
 BROWSER_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -57,12 +67,50 @@ _LIST_TTL = 3 * 3600
 _LIST_LOCK = threading.Lock()
 _LIST_CACHE = {'time': 0.0, 'channels': [], 'letters': []}
 
+# Il calendario cambia durante la giornata: cache breve.
+_SCHEDULE_TTL = 5 * 60
+_SCHEDULE_LOCK = threading.Lock()
+_SCHEDULE_CACHE = {'time': 0.0, 'events': [], 'sports': [], 'featured': []}
+
 _CARD_RE = re.compile(r'<a\s+class="card"(.*?)</a>', re.S | re.I)
 _ID_RE = re.compile(r'href="[^"]*?/watch\.php\?id=(\d+)"', re.I)
 _TITLE_RE = re.compile(r'class="card__title"[^>]*>(.*?)</div>', re.S | re.I)
 _ATTR_TITLE_RE = re.compile(r'data-title="([^"]*)"', re.I)
 _FIRST_RE = re.compile(r'data-first="([^"]*)"', re.I)
 _TAG_RE = re.compile(r'<[^>]+>')
+
+# Calendario eventi: dayTitle, categorie (catHeader) ed eventi con i relativi
+# canali. Gli eventi sono div annidati, quindi li isoliamo con un lookahead
+# sul token successivo invece di provare a bilanciare i tag.
+_SCHEDULE_TOKEN_RE = re.compile(
+    r'<div class="schedule__dayTitle"[^>]*>(?P<day>.*?)</div>'
+    r'|<div class="schedule__catHeader"[^>]*>.*?'
+    r'<div class="card__meta"[^>]*>(?P<category>.*?)</div>'
+    r'|<div class="schedule__event">(?P<event>.*?)'
+    r'(?=<div class="schedule__event">|<div class="schedule__catHeader"'
+    r'|<div class="schedule__dayTitle"|</section>|\Z)',
+    re.S | re.I
+)
+_EVENT_TIME_RE = re.compile(
+    r'class="schedule__time"[^>]*data-time="([^"]*)"', re.I)
+_EVENT_TITLE_RE = re.compile(
+    r'class="schedule__eventTitle"[^>]*>(.*?)</span>', re.S | re.I)
+_EVENT_ATTR_RE = re.compile(
+    r'class="schedule__eventHeader"[^>]*data-title="([^"]*)"', re.S | re.I)
+_CHANNEL_LINK_RE = re.compile(
+    r'<a[^>]*href="[^"]*?watch\.php\?id=(\d+)"[^>]*>(.*?)</a>', re.S | re.I)
+_CHANNEL_TITLE_RE = re.compile(r'title="([^"]*)"', re.I)
+_CLOCK_SUFFIX_RE = re.compile(r'\s*\d{1,2}:\d{2}\s*$')
+
+# Eventi in evidenza (slider della home): puntano a /stream/stream-<id>.php,
+# ossia la variante PPV. Anche questi id rispondono su xstream come DADY<id>.
+_FEATURED_RE = re.compile(
+    r'<a class="upcoming-card" href="/stream/stream-(\d+)\.php"[^>]*>'
+    r'(.*?)</a>', re.S | re.I)
+_FEATURED_TITLE_RE = re.compile(
+    r'class="upcoming-card__title"[^>]*>(.*?)</div>', re.S | re.I)
+_FEATURED_IMG_RE = re.compile(r'<img[^>]*src="([^"]+)"', re.I)
+_FEATURED_ALT_RE = re.compile(r'<img[^>]*alt="([^"]*)"', re.I)
 
 _GROUP_LABELS = {'#': '#', '0-9': '0-9', '?': 'Altri'}
 
@@ -259,12 +307,186 @@ def _channel_item(item, channel):
 
 
 # ============================================================
+# Calendario eventi live
+# ============================================================
+
+def _parse_schedule(html):
+    """Estrae dal calendario della home gli eventi con i relativi canali."""
+    events = []
+    sports = []
+    seen_events = set()
+    day = ''
+    category = ''
+
+    for match in _SCHEDULE_TOKEN_RE.finditer(html or ''):
+        if match.group('day') is not None:
+            day = _clean_text(match.group('day'))
+            continue
+        if match.group('category') is not None:
+            category = _clean_text(match.group('category'))
+            if category and category not in sports:
+                sports.append(category)
+            continue
+
+        block = match.group('event') or ''
+        channels = []
+        seen_ids = set()
+        for link in _CHANNEL_LINK_RE.finditer(block):
+            channel_id = link.group(1)
+            if channel_id in seen_ids:
+                continue
+            seen_ids.add(channel_id)
+            match_name = _CHANNEL_TITLE_RE.search(link.group(0))
+            name = _clean_text(match_name.group(1) if match_name else '')
+            if not name:
+                name = _clean_text(link.group(2))
+            if not name:
+                name = 'Canale %s' % channel_id
+            channels.append({'id': channel_id, 'name': name})
+
+        # Senza canali l'evento non è riproducibile: lo saltiamo.
+        if not channels:
+            continue
+
+        match_time = _EVENT_TIME_RE.search(block)
+        start = (match_time.group(1) if match_time else '').strip()
+
+        match_title = _EVENT_TITLE_RE.search(block)
+        title = _clean_text(match_title.group(1) if match_title else '')
+        if not title:
+            match_attr = _EVENT_ATTR_RE.search(block)
+            title = _clean_text(match_attr.group(1) if match_attr else '')
+            # Il data-title termina con l'orario di inizio.
+            title = _CLOCK_SUFFIX_RE.sub('', title)
+        if not title:
+            title = 'Evento %s' % (start or '')
+
+        key = (start, title.lower(),
+               tuple(sorted(channel['id'] for channel in channels)))
+        if key in seen_events:
+            continue
+        seen_events.add(key)
+
+        events.append({
+            'day': day,
+            'category': category,
+            'time': start,
+            'title': title,
+            'channels': channels
+        })
+
+    events.sort(key=lambda event: (event['time'] or '99:99',
+                                   event['title'].lower()))
+    return events, sports
+
+
+def _parse_featured(html):
+    """Eventi PPV in evidenza dallo slider della home."""
+    featured = []
+    seen = set()
+
+    for match in _FEATURED_RE.finditer(html or ''):
+        channel_id = match.group(1)
+        if channel_id in seen:
+            continue
+
+        block = match.group(2) or ''
+        match_title = _FEATURED_TITLE_RE.search(block)
+        title = _clean_text(match_title.group(1) if match_title else '')
+        if not title:
+            match_alt = _FEATURED_ALT_RE.search(block)
+            title = _clean_text(match_alt.group(1) if match_alt else '')
+        if not title:
+            title = 'Evento %s' % channel_id
+
+        match_img = _FEATURED_IMG_RE.search(block)
+        thumbnail = match_img.group(1) if match_img else ''
+
+        seen.add(channel_id)
+        featured.append({
+            'id': channel_id,
+            'title': title,
+            'thumbnail': thumbnail
+        })
+
+    return featured
+
+
+def _fetch_schedule(force=False):
+    now = time.time()
+    with _SCHEDULE_LOCK:
+        cached = _SCHEDULE_CACHE['events']
+        if (not force and cached
+                and now - _SCHEDULE_CACHE['time'] < _SCHEDULE_TTL):
+            return (cached, _SCHEDULE_CACHE['sports'],
+                    _SCHEDULE_CACHE['featured'])
+
+        try:
+            response = _http_get(SCHEDULE_URL, timeout=(6, 20))
+            response.raise_for_status()
+            events, sports = _parse_schedule(response.text)
+            featured = _parse_featured(response.text)
+        except Exception as exc:
+            if cached:
+                logger.info('daddylive: calendario non aggiornato, uso la cache (%s)'
+                            % exc)
+                return (cached, _SCHEDULE_CACHE['sports'],
+                        _SCHEDULE_CACHE['featured'])
+            raise
+
+        if not events:
+            if cached:
+                logger.info('daddylive: calendario vuoto, uso la cache')
+                return (cached, _SCHEDULE_CACHE['sports'],
+                        _SCHEDULE_CACHE['featured'])
+            raise IOError('nessun evento nel calendario')
+
+        _SCHEDULE_CACHE['time'] = now
+        _SCHEDULE_CACHE['events'] = events
+        _SCHEDULE_CACHE['sports'] = sports
+        _SCHEDULE_CACHE['featured'] = featured
+        logger.info('daddylive: %d eventi live caricati' % len(events))
+        return events, sports, featured
+
+
+def _event_item(item, event):
+    start = event.get('time') or '--:--'
+    title = '[%s] %s' % (start, event.get('title') or 'Evento')
+
+    names = [channel.get('name') for channel in event.get('channels') or []]
+    lines = ['[B]%s[/B]' % start]
+    if event.get('day'):
+        lines.append(event['day'])
+    if event.get('category'):
+        lines.append('Sport: %s' % event['category'])
+    if names:
+        lines.append('Canali: %s' % ', '.join(names))
+    lines.append('Orari del sito: UK (GMT)')
+
+    return item.clone(
+        title=title,
+        fulltitle=title,
+        plot='\n'.join(lines),
+        channels=event.get('channels') or [],
+        event_title=event.get('title') or '',
+        event_time=start,
+        sport=event.get('category') or '',
+        day=event.get('day') or '',
+        action='event',
+        kind='event'
+    )
+
+
+# ============================================================
 # Menu
 # ============================================================
 
 @support.menu
 def mainlist(item):
     top = [
+        ('Eventi live di oggi', ['', 'events']),
+        ('Eventi in evidenza (PPV)', ['', 'featured']),
+        ('Eventi per sport', ['', 'sports']),
         ('Canali Italiani 24/7', ['', 'italian']),
         ('Tutti i canali 24/7 (A-Z)', ['', 'letters'])
     ]
@@ -338,34 +560,164 @@ def search(item, text):
     if not query:
         return []
 
+    words = [word for word in re.split(r'\s+', query) if word]
+    itemlist = []
+
+    # Eventi live: corrispondenza su titolo e sport.
+    try:
+        all_events, _sports, _featured = _fetch_schedule()
+    except Exception as exc:
+        logger.info('daddylive: calendario non disponibile per la ricerca (%s)'
+                    % exc)
+        all_events = []
+    for event in all_events:
+        haystack = ('%s %s' % (event.get('title', ''),
+                               event.get('category', ''))).lower()
+        if all(word in haystack for word in words):
+            itemlist.append(_event_item(item, event))
+
+    # Canali 24/7: corrispondenza su titolo e nome esteso.
     try:
         all_channels, _groups = _fetch_channels()
     except Exception as exc:
-        logger.error('daddylive: ricerca non disponibile (%s)' % exc)
+        logger.error('daddylive: ricerca canali non disponibile (%s)' % exc)
+        all_channels = []
+    for channel in all_channels:
+        if all(word in channel.get('search', '') for word in words):
+            itemlist.append(_channel_item(item, channel))
+
+    return itemlist
+
+
+def featured(item):
+    logger.debug()
+    try:
+        _events, _sports, featured_list = _fetch_schedule()
+    except Exception as exc:
+        logger.error('daddylive: eventi in evidenza non disponibili (%s)' % exc)
+        platformtools.dialog_ok('DaddyLive',
+                                'Eventi in evidenza non disponibili. Riprova più tardi.')
         return []
 
-    words = [word for word in re.split(r'\s+', query) if word]
-    selected = [
-        channel for channel in all_channels
-        if all(word in channel.get('search', '') for word in words)
-    ]
-    return [_channel_item(item, channel) for channel in selected]
+    if not featured_list:
+        platformtools.dialog_ok('DaddyLive',
+                                'Nessun evento in evidenza al momento.')
+        return []
+
+    itemlist = []
+    for event in featured_list:
+        title = event.get('title') or ('Evento %s' % event.get('id'))
+        itemlist.append(item.clone(
+            title=title,
+            fulltitle=title,
+            plot='Evento in evidenza DaddyLive (PPV)\nStream ID: %s'
+                 % event.get('id'),
+            thumbnail=event.get('thumbnail') or '',
+            item_id=event.get('id') or '',
+            channel_name=title,
+            action='findvideos',
+            kind='event'
+        ))
+    return itemlist
+
+
+def events(item):
+    logger.debug()
+    sport = item.__dict__.get('sport') or ''
+    try:
+        all_events, _sports, _featured = _fetch_schedule()
+    except Exception as exc:
+        logger.error('daddylive: calendario non disponibile (%s)' % exc)
+        platformtools.dialog_ok('DaddyLive',
+                                'Calendario eventi non disponibile. Riprova più tardi.')
+        return []
+
+    selected = [event for event in all_events
+                if not sport or event.get('category') == sport]
+    if not selected:
+        platformtools.dialog_ok('DaddyLive',
+                                'Nessun evento in programma al momento.')
+        return []
+    return [_event_item(item, event) for event in selected]
+
+
+def sports(item):
+    logger.debug()
+    try:
+        all_events, sports_list, _featured = _fetch_schedule()
+    except Exception as exc:
+        logger.error('daddylive: calendario non disponibile (%s)' % exc)
+        platformtools.dialog_ok('DaddyLive',
+                                'Calendario eventi non disponibile. Riprova più tardi.')
+        return []
+
+    counts = {}
+    for event in all_events:
+        category = event.get('category') or ''
+        counts[category] = counts.get(category, 0) + 1
+
+    itemlist = [item.clone(
+        title='Tutti gli eventi (%d)' % len(all_events),
+        fulltitle='Tutti gli eventi',
+        plot='%d eventi in programma' % len(all_events),
+        sport='',
+        action='events',
+        kind='sport'
+    )]
+    for category in sports_list:
+        count = counts.get(category, 0)
+        if not count:
+            continue
+        itemlist.append(item.clone(
+            title='%s (%d)' % (category, count),
+            fulltitle=category,
+            plot='%d eventi' % count,
+            sport=category,
+            action='events',
+            kind='sport'
+        ))
+    return itemlist
+
+
+def event(item):
+    logger.debug()
+    channels = item.__dict__.get('channels') or []
+    if not channels:
+        platformtools.dialog_ok('DaddyLive',
+                                'Nessun canale disponibile per questo evento.')
+        return []
+
+    event_title = item.__dict__.get('event_title') or item.title
+    start = item.__dict__.get('event_time') or ''
+
+    itemlist = []
+    for channel in channels:
+        name = channel.get('name') or ('Canale %s' % channel.get('id'))
+        lines = []
+        if start:
+            lines.append('[B]%s[/B]' % start)
+        lines.append(event_title)
+        lines.append('Canale %s' % channel.get('id'))
+        itemlist.append(item.clone(
+            title=name,
+            fulltitle=name,
+            plot='\n'.join(lines),
+            item_id=channel.get('id') or '',
+            channel_name=name,
+            action='findvideos',
+            kind='channel'
+        ))
+    return itemlist
 
 
 # ============================================================
 # Risoluzione stream: xstream.st -> playlist candyshop
 # ============================================================
 
-def _xstream_urls(channel_id):
-    url = XSTREAM_URL % str(channel_id)
-    headers = {'Referer': '%s/hub/stream-%s.php' % (host, channel_id)}
-    response = _http_get(url, headers=headers, timeout=(6, 20), retries=1)
-    response.raise_for_status()
-
-    match = re.search(r'const\s+streamUrls\s*=\s*\[(.*?)\];',
-                      response.text, re.S)
+def _parse_stream_urls(text):
+    match = re.search(r'const\s+streamUrls\s*=\s*\[(.*?)\];', text, re.S)
     if not match:
-        raise IOError('streamUrls non trovato')
+        return []
 
     block = match.group(1)
     urls = []
@@ -382,6 +734,37 @@ def _xstream_urls(channel_id):
             urls.append(value.replace('\\u0026', '&').replace('\\/', '/'))
 
     return urls
+
+
+def _xstream_urls(channel_id):
+    """Playlist candyshop esposte da xstream.st per il canale indicato.
+
+    La pagina del player che usa ancora xstream.st è /watch/stream-<id>.php:
+    /stream/ e /hub/ sono passati al widget Turnstile di dembed. xstream non
+    controlla il Referer, ma lo inviamo comunque corretto e come ultimo
+    tentativo ripetiamo senza header.
+    """
+    url = XSTREAM_URL % str(channel_id)
+    referers = (
+        PLAYER_URL % str(channel_id),
+        '',
+    )
+
+    last_error = None
+    for referer in referers:
+        headers = {'Referer': referer} if referer else {}
+        try:
+            response = _http_get(url, headers=headers, timeout=(6, 15),
+                                 retries=0)
+            response.raise_for_status()
+            urls = _parse_stream_urls(response.text)
+            if urls:
+                return urls
+            last_error = IOError('streamUrls non trovato')
+        except Exception as exc:
+            last_error = exc
+
+    raise last_error or IOError('streamUrls non trovato')
 
 
 def _fetch_playlist(url, timeout=(5, 12)):
@@ -695,7 +1078,7 @@ def findvideos(item):
         url=local_url,
         manifest='hls',
         action='play',
-        referer='%s/hub/stream-%s.php' % (host, channel_id),
+        referer=PLAYER_URL % str(channel_id),
         title=item.title
     )
 
