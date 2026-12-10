@@ -1079,7 +1079,8 @@ def findvideos(item):
         manifest='hls',
         action='play',
         referer=PLAYER_URL % str(channel_id),
-        title=item.title
+        title=item.title,
+        live=True
     )
 
     return support.server(

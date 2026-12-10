@@ -2551,6 +2551,7 @@ def event_play(item):
             referer=referer or origin + '/',
             origin=origin,
             resolved=True,
+            live=True,
         )
         return support.server(play_item, itemlist=[play_item],
                               Download=False, Videolibrary=False,
@@ -2573,6 +2574,7 @@ def event_play(item):
         referer=referer or origin + '/',
         origin=origin,
         resolved=True,
+        live=True,
     )
     if clean.endswith('.m3u8'):
         play_item.manifest = 'hls'

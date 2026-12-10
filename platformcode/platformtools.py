@@ -373,12 +373,18 @@ def render_items(itemlist, parent_item):
 
         listitem.setArt(art)
 
-        # Avoid a SQLite lookup and a Kodi property call when there is nothing to resume
-        played_time = get_played_time(item) if infoLabels.get('tmdb_id') else 0
+        # Avoid a SQLite lookup and a Kodi property call when there is nothing to resume.
+        # Un evento live non ha una posizione da riprendere: niente resume point.
+        played_time = (get_played_time(item)
+                       if infoLabels.get('tmdb_id') and not item.live else 0)
         if played_time:
             listitem.setProperty('ResumeTime', str(played_time))
 
-        if player_mode == 1 and item.action == "play" and not item.nfo:
+        # In modalita' Bookmark l'item viene marcato come playable e Kodi apre il
+        # player prima della risoluzione. Per i live non lo facciamo: la
+        # riproduzione passa sempre dal plugin che usa la modalita' Live.
+        if player_mode == 1 and item.action == "play" and not item.nfo \
+                and not item.live:
             listitem.setProperty('IsPlayable', 'true')
 
         if item.infoLabels.get('castandrole'):
@@ -1521,8 +1527,15 @@ def set_player(item, xlistitem, mediaurl, view, strm):
         return
 
     player_mode = None
+    # Un live non ha una timeline da riprendere: usa sempre la modalita' Live
+    # (riproduzione diretta senza StartOffset ne' segnalibro), qualunque sia la
+    # modalita' scelta nelle impostazioni. Cosi' il Bookmark resta per film e
+    # serie e non lascia resume point su eventi e canali in diretta.
+    if item.live:
+        player_mode = 4
+
     # If it is a strm file, play is not necessary
-    if strm:
+    elif strm:
         xbmcplugin.setResolvedUrl(int(sys.argv[1]), True, xlistitem)
 
     else:
@@ -1547,22 +1560,26 @@ def set_player(item, xlistitem, mediaurl, view, strm):
         elif "megacrypter.com" in mediaurl: player_mode = 3
         logger.info("mediaurl=" + mediaurl)
         prevent_busy()
-        if player_mode in [0,1]:
+        if player_mode in [0,1,4]:
             if player_mode in [1]:
                 xlistitem.setProperty('StartOffset','{}'.format(resume_playback(get_played_time(item))))
 
-            logger.info('Player Mode:',['Direct', 'Bookmark'][player_mode])
+            logger.info('Player Mode:',['Direct', 'Bookmark', 'Built-in',
+                                        'Download and play', 'Live'][player_mode])
             # Add the listitem to a playlist
             playlist = xbmc.PlayList(xbmc.PLAYLIST_VIDEO)
             playlist.clear()
             playlist.add(mediaurl, xlistitem)
             # Reproduce
             xbmc_player.play(playlist, xlistitem)
-            add_next_to_playlist(item)
 
-            if config.get_setting('trakt_sync'):
-                from core import trakt_tools
-                trakt_tools.wait_for_update_trakt()
+            # Un live non ha episodi successivi ne' va segnato come visto.
+            if player_mode != 4:
+                add_next_to_playlist(item)
+
+                if config.get_setting('trakt_sync'):
+                    from core import trakt_tools
+                    trakt_tools.wait_for_update_trakt()
 
         elif player_mode == 2:
             logger.info('Player Mode: Built-In')
@@ -1577,7 +1594,8 @@ def set_player(item, xlistitem, mediaurl, view, strm):
     # if it is a video library file send to mark as seen
     if strm or item.strm_path: item.options['strm'] = True
 
-    if not mediaurl.startswith('plugin'):
+    # I live non vengono segnati come visti (non hanno una durata reale).
+    if not item.live and not mediaurl.startswith('plugin'):
         from platformcode import xbmc_videolibrary
         xbmc_videolibrary.mark_auto_as_watched(item)
 

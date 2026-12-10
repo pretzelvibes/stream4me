@@ -2043,7 +2043,8 @@ def findvideos(item):
         manifest='hls',
         action='play',
         referer=stream_page,
-        title=item.title
+        title=item.title,
+        live=True
     )
 
     return support.server(
