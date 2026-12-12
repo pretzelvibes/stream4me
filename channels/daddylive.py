@@ -18,31 +18,27 @@
 #  1. TimStreams: il canale viene cercato per nome nel suo catalogo (API
 #     /api/channels) e risolto sulla pagina prodigyliquise.ddns.net; in
 #     alternativa si segue l'iframe del widget /plus/ di DaddyLive, che punta
-#     allo stesso provider. La riproduzione passa dal proxy di channels/
-#     timstreams.py, che gestisce finestra live, ticket e segmenti PNG.
+#     allo stesso provider. La riproduzione usa l'API pubblica di channels/
+#     timstreams.py e il proxy condiviso di core/hlsproxy.py (finestra live,
+#     ticket e segmenti PNG).
 #  2. xstream.st come ultimo tentativo: /watch/stream-<id>.php espone 5
 #     playlist candyshop senza il widget Turnstile di dembed (usato invece da
 #     /stream/, /hub/ e altre varianti). I segmenti candyshop sono normali
 #     MPEG-TS (a volte con estensione .js) e non richiedono Referer.
 #
-# Per xstream il proxy locale serve playlist e segmenti: candyshop rifiuta con
-# 403 qualunque richiesta che contenga un header Referer, e il player ne invia
-# sempre uno. Il proxy lo rimuove e restituisce i byte MPEG-TS così come sono.
+# Per xstream il proxy locale (core/hlsproxy.py) serve playlist e segmenti:
+# candyshop rifiuta con 403 qualunque richiesta che contenga un header
+# Referer, e il player ne invia sempre uno.
 
-import http.server as http_server
 import json
-import os
 import re
-import socket
-import socketserver
-import sys
 import threading
 import time
 import unicodedata
 from html import unescape as html_unescape
-from urllib.parse import parse_qs, quote, urljoin, urlparse
+from urllib.parse import urljoin, urlparse
 
-from core import support
+from core import hlsproxy, support
 from platformcode import logger, platformtools
 
 try:
@@ -950,25 +946,14 @@ def _get_segment(url):
     if response.status_code in (403, 404, 410):
         raise IOError('segmento HTTP %s' % response.status_code)
     response.raise_for_status()
-
-    # I segmenti candyshop hanno estensione .js ma sono MPEG-TS: alcuni nodi
-    # del CDN li etichettano come javascript/testo e il player li scarterebbe.
-    content_type = str(response.headers.get('Content-Type') or '').lower()
-    if (not content_type or 'javascript' in content_type
-            or 'text/html' in content_type):
-        content_type = 'video/mp2t'
-    return response.content, content_type
+    return response.content
 
 
 # ============================================================
 # Proxy HTTP locale (playlist e segmenti)
 # ============================================================
 
-_PROXY_LOCK = threading.Lock()
 _PROXY = {
-    'server': None,
-    'port': 0,
-    'sid': '',
     'channel_id': '',
     'media_url': '',
     'text': '',
@@ -977,58 +962,6 @@ _PROXY = {
     'fetched_at': 0.0,
     'refresh_lock': threading.RLock()
 }
-
-
-def _random_sid():
-    return os.urandom(8).hex()
-
-
-def _absolute_uri_attrs(line, base_url, prefix):
-    """Riscrive gli URI dentro gli attributi delle direttive HLS.
-
-    Tutto passa dal proxy locale: anche le chiavi e le mappe non devono
-    ricevere il Referer del player.
-    """
-    def replace_uri(match):
-        uri = match.group(2)
-        if not uri or uri.startswith('data:'):
-            return match.group(0)
-        absolute = urljoin(base_url, uri)
-        if absolute.lower().split('?')[0].endswith('.m3u8'):
-            endpoint = 'variant.m3u8'
-        else:
-            endpoint = 'resource'
-        target = (prefix + endpoint + '?u='
-                  + quote(absolute.encode('utf-8'), safe=''))
-        return match.group(1) + target + match.group(3)
-
-    return re.sub(r'(URI=")([^"]+)(")', replace_uri, line)
-
-
-def _rewrite_playlist(text, base_url, prefix):
-    """Converte una playlist HLS in una versione servibile al player.
-
-    Playlist, variant, segmenti e risorse passano dal proxy locale, che
-    elimina il Referer prima di contattare il CDN.
-    """
-    is_master = ('#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text
-                 or '#EXT-X-I-FRAME-STREAM-INF' in text)
-    output = []
-
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('#'):
-            output.append(_absolute_uri_attrs(stripped, base_url, prefix))
-            continue
-
-        absolute = urljoin(base_url, stripped)
-        endpoint = 'variant.m3u8' if is_master else 'segment.ts'
-        output.append(prefix + endpoint + '?u='
-                      + quote(absolute.encode('utf-8'), safe=''))
-
-    return '\n'.join(output) + '\n'
 
 
 def _live_playlist():
@@ -1059,112 +992,38 @@ def _live_playlist():
         return text, base_url
 
 
-class _ProxyServer(socketserver.ThreadingMixIn, http_server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class _XstreamBackend(object):
+    """Backend del proxy condiviso per le playlist candyshop di xstream."""
 
-    def handle_error(self, request, client_address):
-        # Connessioni chiuse dal player: non sono errori da loggare.
-        if isinstance(sys.exc_info()[1], (socket.error, socket.timeout)):
-            return
-        socketserver.BaseServer.handle_error(self, request, client_address)
+    name = 'daddylive'
 
-
-class _ProxyHandler(http_server.BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    timeout = 20
-    disable_nagle_algorithm = True
-
-    def do_GET(self):
-        self._serve(True)
-
-    def do_HEAD(self):
-        self._serve(False)
-
-    def _serve(self, with_body):
-        parsed = urlparse(self.path)
-        sid = _PROXY.get('sid') or ''
-        prefix = '/p/%s/' % sid
-        if not sid or not parsed.path.startswith(prefix):
-            self.send_error(404)
-            return
-
-        route = parsed.path[len(prefix):]
-        params = parse_qs(parsed.query)
-        upstream = params.get('u', [''])[0]
-        referer = _PROXY.get('referer') or ''
-
+    def playlist(self, upstream):
+        if not upstream:
+            return _live_playlist()
         try:
-            if route == 'playlist.m3u8':
-                if upstream:
-                    text, base_url = _fetch_playlist(upstream, referer=referer)
-                else:
-                    text, base_url = _live_playlist()
-                data = _rewrite_playlist(text, base_url, prefix).encode('utf-8')
-                content_type = 'application/vnd.apple.mpegurl'
+            return _fetch_playlist(upstream, referer=_PROXY['referer'])
+        except Exception:
+            # Il token del variant è scaduto: si riparte dalla playlist
+            # principale, che viene risolta di nuovo.
+            return _live_playlist()
 
-            elif route == 'variant.m3u8':
-                if not upstream:
-                    self.send_error(404)
-                    return
-                try:
-                    text, base_url = _fetch_playlist(upstream,
-                                                    referer=referer)
-                except Exception:
-                    # Il token del variant è scaduto: si riparte dalla
-                    # playlist principale, che viene risolta di nuovo.
-                    text, base_url = _live_playlist()
-                data = _rewrite_playlist(text, base_url, prefix).encode('utf-8')
-                content_type = 'application/vnd.apple.mpegurl'
+    def segment(self, url):
+        # I segmenti candyshop hanno estensione .js ma sono MPEG-TS: il proxy
+        # condiviso li serve già come video/mp2t.
+        return _get_segment(url)
 
-            elif route == 'segment.ts':
-                if not upstream:
-                    self.send_error(404)
-                    return
-                data, content_type = _get_segment(upstream)
+    def resource(self, url):
+        referer = _PROXY.get('referer') or ''
+        headers = {'Referer': referer} if referer else None
+        response = _http_get(url, headers=headers, timeout=(5, 15),
+                             retries=0)
+        response.raise_for_status()
+        content_type = str(response.headers.get('Content-Type')
+                           or 'application/octet-stream')
+        return response.content, content_type
 
-            elif route == 'resource':
-                if not upstream:
-                    self.send_error(404)
-                    return
-                headers = {'Referer': referer} if referer else None
-                response = _http_get(upstream, headers=headers,
-                                     timeout=(5, 15), retries=0)
-                response.raise_for_status()
-                data = response.content
-                content_type = str(
-                    response.headers.get('Content-Type')
-                    or 'application/octet-stream'
-                )
 
-            else:
-                self.send_error(404)
-                return
-
-        except Exception as exc:
-            # Un segmento che esce dalla finestra live è normale: non è un
-            # guasto del canale, quindi non lo segnaliamo come errore.
-            if route == 'segment.ts':
-                logger.info('daddylive proxy %s: %s' % (route, exc))
-            else:
-                logger.error('daddylive proxy %s: %s' % (route, exc))
-            self.send_error(502)
-            return
-
-        self.send_response(200)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
-        self.end_headers()
-
-        if with_body:
-            try:
-                self.wfile.write(data)
-            except (socket.error, socket.timeout):
-                pass
-
-    def log_message(self, *args):
-        pass
+_proxy = hlsproxy.Proxy('daddylive', _XstreamBackend())
 
 
 def _start_proxy(channel_id, media_url, text, referer=''):
@@ -1175,21 +1034,8 @@ def _start_proxy(channel_id, media_url, text, referer=''):
         _PROXY['base_url'] = media_url
         _PROXY['referer'] = referer or ''
         _PROXY['fetched_at'] = time.time()
-        _PROXY['sid'] = _random_sid()
 
-    if _PROXY['server'] is None:
-        with _PROXY_LOCK:
-            if _PROXY['server'] is None:
-                server = _ProxyServer(('127.0.0.1', 0), _ProxyHandler)
-                _PROXY['port'] = server.server_address[1]
-                _PROXY['server'] = server
-                thread = threading.Thread(target=server.serve_forever)
-                thread.daemon = True
-                thread.start()
-                logger.info('daddylive proxy avviato su 127.0.0.1:%d'
-                            % _PROXY['port'])
-
-    return _PROXY['port'], _PROXY['sid']
+    return _proxy.start()
 
 
 # ============================================================
@@ -1220,9 +1066,9 @@ def findvideos(item):
 
     channel_name = _channel_name_for(channel_id, item)
 
-    # TimStreams: canali sportivi e feed live. Usa il proxy del modulo
-    # omonimo, che decodifica anche i segmenti PNG (TikTok) e gestisce la
-    # finestra live e il rinnovo del ticket.
+    # TimStreams: canali sportivi e feed live. L'API pubblica del canale
+    # omonimo gestisce risoluzione, proxy condiviso, finestra live, ticket e
+    # segmenti PNG (TikTok).
     candidates = []
     if channel_name:
         for page_url in _tims_urls_for_name(channel_name):
@@ -1239,29 +1085,9 @@ def findvideos(item):
     for player_url in candidates:
         try:
             from channels import timstreams
-            media_url, stream_page, ticket_url = timstreams._resolve_stream(
-                player_url)
-            port, sid = timstreams._start_proxy(
-                media_url, stream_page, stream_page, ticket_url)
-            timstreams._warm_up_stream()
-            local_url = ('http://127.0.0.1:%d/p/%s/playlist.m3u8'
-                         % (port, sid))
             logger.info('daddylive: riproduzione canale %s da TimStreams (%s)'
-                        % (channel_id, stream_page))
-
-            play_item = item.clone(
-                server='directo',
-                url=local_url,
-                manifest='hls',
-                action='play',
-                referer=stream_page,
-                title=item.title,
-                live=True
-            )
-            return support.server(
-                play_item, itemlist=[play_item],
-                Download=False, Videolibrary=False, CheckLinks=False
-            )
+                        % (channel_id, player_url))
+            return timstreams.play_stream(item, player_url)
         except Exception as exc:
             logger.info('daddylive: TimStreams non ha risolto il canale %s '
                         '(%s)' % (channel_id, exc))

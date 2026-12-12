@@ -4,22 +4,15 @@
 # ------------------------------------------------------------
 
 import base64
-import binascii
 import calendar
-import os
 import re
-import socket
-import sys
 import threading
 import time
-from collections import OrderedDict, deque
 from datetime import datetime, timedelta
 
 
-import http.server as http_server
-import socketserver
-from urllib.parse import parse_qs, quote, urljoin, urlparse
-from core import httptools, pngsegment, support
+from urllib.parse import quote, urljoin, urlparse
+from core import httptools, hlsproxy, pngsegment, support
 from platformcode import logger
 
 try:
@@ -1092,31 +1085,10 @@ def decode_segment(data):
 
 _PROXY_LOCK = threading.Lock()
 _REFRESH_LOCK = threading.Lock()
-_SEGMENT_LOCK = threading.Lock()
-_SEGMENT_CACHE = OrderedDict()
-# La playlist locale accumula 6-10 segmenti (circa 30-40 s). La cache non deve
-# mai sfrattare un segmento ancora in lista: oltre questa soglia vengono
-# eliminati solo quelli già usciti dalla playlist (vedi _download_segment).
-_SEGMENT_CACHE_MAX = 8
-_SEGMENT_EVENTS = {}
 # URL attualmente presenti nella playlist servita al player.
 _LIVE_URLS = set()
 
-# Precaricamento: decodifica in anticipo i prossimi segmenti, così il player
-# non deve aspettare download e decodifica PNG ad ogni richiesta.
-# Due thread permettono di sovrapporre rete e decodifica: mentre uno decodifica
-# un segmento l'altro sta già scaricando il successivo (utile sui dispositivi
-# lenti, dove la sola decodifica Python può pesare centinaia di millisecondi).
-_PREFETCH_COND = threading.Condition()
-_PREFETCH_QUEUE = deque()
-_PREFETCH_THREADS = []
-_PREFETCH_WORKERS = 2
-_PREFETCH_MAX = 6
-
 _PROXY = {
-    'server': None,
-    'port': 0,
-    'sid': '',
     'media_url': '',
     'stream_page': '',
     'referer': host + '/'
@@ -1177,50 +1149,6 @@ _LIVE_IDLE = 30.0          # senza richieste del player l'updater si ferma
 _LIVE_FULL_EVERY = 6.0     # non riprovare la pagina troppo spesso
 _LIVE_PRIME_TRIES = 3
 _LIVE_PRIME_WAIT = 25.0
-
-
-def _random_sid():
-    sid = binascii.hexlify(os.urandom(8))
-    return sid.decode('ascii')
-
-
-def _rewrite_playlist(text, base_url, prefix):
-    text = re.sub(r'RESOLUTION=\d+(?!x),', '', text)
-    is_master = '#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text
-    output = []
-
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-
-        if stripped.startswith('#'):
-            def replace_uri(match):
-                uri = match.group(2)
-                if not uri or uri.startswith('data:'):
-                    return match.group(0)
-                absolute = urljoin(base_url, uri)
-                is_playlist = is_master and (
-                    stripped.startswith('#EXT-X-MEDIA')
-                    or stripped.startswith('#EXT-X-I-FRAME-STREAM-INF')
-                    or uri.lower().split('?')[0].endswith('.m3u8')
-                )
-                endpoint = 'variant.m3u8' if is_playlist else 'resource'
-                return (
-                    match.group(1) + prefix + endpoint + '?u='
-                    + quote(absolute.encode('utf-8'), safe='') + match.group(3)
-                )
-
-            output.append(re.sub(r'(URI=")([^"]+)(")', replace_uri, line))
-        else:
-            absolute = urljoin(base_url, stripped)
-            endpoint = 'variant.m3u8' if is_master else 'segment.ts'
-            output.append(
-                prefix + endpoint + '?u='
-                + quote(absolute.encode('utf-8'), safe='')
-            )
-
-    return '\n'.join(output) + '\n'
 
 
 def _fetch_playlist_once(url):
@@ -1401,7 +1329,7 @@ def _live_publish(text, base_url):
 
     # La deduplica per URL evita di riscaricare i segmenti già presenti;
     # quelli vecchi restano in coda solo se sono ancora nella finestra.
-    _prefetch_segments([url for _seq, _duration, url in segments])
+    _segments.prefetch([url for _seq, _duration, url in segments])
 
 
 def _ticket_reset():
@@ -1696,146 +1624,25 @@ def _live_playlist():
     return text, base_url
 
 
-def _cache_touch(url):
-    """Segna un segmento come usato di recente.
-
-    OrderedDict.move_to_end non esiste in Python 2.7 (Kodi 18), quindi
-    riposizioniamo la chiave a mano. Va chiamata con _SEGMENT_LOCK acquisito.
-    """
-    try:
-        segment = _SEGMENT_CACHE.pop(url)
-    except KeyError:
-        return
-    _SEGMENT_CACHE[url] = segment
-
-
-def _cache_segment(url, segment):
-    """Salva un segmento decodificato, sfrattando quelli non più in playlist.
-
-    I segmenti ancora elencati non vengono mai eliminati: inputstream.adaptive
-    legge con circa 16 secondi di ritardo e potrebbe chiederli da un momento
-    all'altro. La memoria resta comunque limitata, perché la playlist contiene
-    al massimo otto-dieci segmenti.
-    """
-    with _SEGMENT_LOCK:
-        _SEGMENT_CACHE[url] = segment
-        while len(_SEGMENT_CACHE) > _SEGMENT_CACHE_MAX:
-            victim = None
-            for key in _SEGMENT_CACHE:
-                # Né quelli in playlist né quello appena scaricato: il nuovo
-                # segmento può non essere ancora stato pubblicato.
-                if key not in _LIVE_URLS and key != url:
-                    victim = key
-                    break
-            if victim is None:
-                break
-            _SEGMENT_CACHE.pop(victim)
-
-
-def _download_segment(url):
+def _download_raw_segment(url):
     # Connessione breve e lettura generosa: la lettura è per singolo chunk,
     # quindi una linea lenta ma stabile non viene interrotta, mentre un CDN
     # bloccato non tiene in attesa il player per 50 secondi (25 + retry).
     # In caso di errore il player (o il prossimo aggiornamento) riprova.
     response = _http_get(url, timeout=(5, 20), retries=0)
     response.raise_for_status()
-    segment = decode_segment(response.content)
-    _cache_segment(url, segment)
-    return segment
+    return response.content
 
 
-def _get_segment(url):
-    with _SEGMENT_LOCK:
-        cached = _SEGMENT_CACHE.get(url)
-        if cached is not None:
-            _cache_touch(url)
-            return cached
-        event = _SEGMENT_EVENTS.get(url)
-        if event is None:
-            event = threading.Event()
-            _SEGMENT_EVENTS[url] = event
-            owner = True
-        else:
-            owner = False
-
-    if not owner:
-        # Un altro thread (proxy o precaricamento) sta già decodificando lo
-        # stesso segmento: aspettiamo invece di decodificarlo due volte.
-        event.wait(60)
-        with _SEGMENT_LOCK:
-            cached = _SEGMENT_CACHE.get(url)
-            if cached is not None:
-                _cache_touch(url)
-                return cached
-        return _download_segment(url)
-
-    try:
-        return _download_segment(url)
-    finally:
-        with _SEGMENT_LOCK:
-            _SEGMENT_EVENTS.pop(url, None)
-        event.set()
-
-
-def _prefetch_worker():
-    while True:
-        with _PREFETCH_COND:
-            while not _PREFETCH_QUEUE:
-                _PREFETCH_COND.wait()
-            url = _PREFETCH_QUEUE.popleft()
-        try:
-            _get_segment(url)
-        except Exception:
-            pass
-
-
-def _start_prefetch_workers():
-    """Avvia (una sola volta) i thread che preparano i segmenti in anticipo."""
-    global _PREFETCH_THREADS
-
-    alive = [thread for thread in _PREFETCH_THREADS if thread.is_alive()]
-    _PREFETCH_THREADS = alive
-    while len(alive) < _PREFETCH_WORKERS:
-        thread = threading.Thread(target=_prefetch_worker)
-        thread.daemon = True
-        thread.start()
-        alive.append(thread)
-        _PREFETCH_THREADS = alive
-
-
-def _prefetch_segments(segment_urls):
-    """Accoda i segmenti mancanti, nell'ordine in cui il player li chiederà.
-
-    Una playlist HLS elenca i segmenti dal più vecchio al più recente e
-    inputstream.adaptive parte dal primo della finestra (la sua latenza live
-    predefinita, 16 s, è più lunga dei 15 s della finestra): accodando gli
-    ultimi tre si saltava proprio il segmento necessario all'avvio, che finiva
-    per essere scaricato solo su richiesta del player, con un'attesa in più.
-    """
-    if not segment_urls:
-        return
-
-    with _SEGMENT_LOCK:
-        pending = set(_PREFETCH_QUEUE)
-        candidates = []
-        for url in segment_urls:
-            if not url or url in pending:
-                continue
-            if url in _SEGMENT_CACHE or url in _SEGMENT_EVENTS:
-                continue
-            candidates.append(url)
-            pending.add(url)
-
-    if not candidates:
-        return
-
-    _start_prefetch_workers()
-
-    with _PREFETCH_COND:
-        room = _PREFETCH_MAX - len(_PREFETCH_QUEUE)
-        if room > 0:
-            _PREFETCH_QUEUE.extend(candidates[:room])
-        _PREFETCH_COND.notify_all()
+# Cache e precaricamento sono in core/hlsproxy.py: qui restano solo il
+# download e la decodifica dei segmenti. in_window protegge i segmenti ancora
+# elencati nella playlist locale dallo sfratto (il player legge in ritardo).
+_segments = hlsproxy.SegmentCache(
+    download=_download_raw_segment,
+    decode=decode_segment,
+    in_window=lambda url: url in _LIVE_URLS,
+    name='timstreams'
+)
 
 
 def _warm_up_stream():
@@ -1849,7 +1656,7 @@ def _warm_up_stream():
     def run():
         try:
             text, base_url = _live_prime()
-            _prefetch_segments(_playlist_segments(text, base_url))
+            _segments.prefetch(_playlist_segments(text, base_url))
         except Exception as exc:
             logger.info('timstreams: precaricamento non riuscito (%s)' % exc)
 
@@ -1858,90 +1665,30 @@ def _warm_up_stream():
     thread.start()
 
 
-class _ProxyServer(socketserver.ThreadingMixIn, http_server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class _LiveBackend(object):
+    """Collega il proxy generico di core/hlsproxy.py alle funzioni del canale."""
 
-    def handle_error(self, request, client_address):
-        # Connessioni chiuse dal player: non sono errori da loggare.
-        if isinstance(sys.exc_info()[1], (socket.error, socket.timeout)):
-            return
-        socketserver.BaseServer.handle_error(self, request, client_address)
+    name = 'timstreams'
+
+    def playlist(self, upstream):
+        if upstream:
+            return _fetch_playlist_once(upstream)
+        # Cache locale: risposta immediata, aggiornamento in background.
+        return _live_playlist()
+
+    def segment(self, url):
+        return _segments.get(url)
+
+    def resource(self, url):
+        response = _http_get(url)
+        response.raise_for_status()
+        data = response.content
+        content_type = str(response.headers.get('Content-Type')
+                           or 'application/octet-stream')
+        return data, content_type
 
 
-class _ProxyHandler(http_server.BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    timeout = 30
-    # Il player legge da 127.0.0.1: senza Nagle la playlist arriva subito.
-    disable_nagle_algorithm = True
-
-    def do_GET(self):
-        self._serve(True)
-
-    def do_HEAD(self):
-        self._serve(False)
-
-    def _serve(self, with_body):
-        parsed = urlparse(self.path)
-        prefix = '/p/%s/' % _PROXY.get('sid', '')
-        if not _PROXY.get('sid') or not parsed.path.startswith(prefix):
-            self.send_error(404)
-            return
-
-        route = parsed.path[len(prefix):]
-        params = parse_qs(parsed.query)
-        upstream = params.get('u', [''])[0]
-
-        if not upstream and route != 'playlist.m3u8':
-            self.send_error(404)
-            return
-
-        try:
-            if route in ('playlist.m3u8', 'variant.m3u8'):
-                if upstream:
-                    text, used_url = _fetch_playlist_once(upstream)
-                else:
-                    # Cache locale: risposta immediata, aggiornamento in background.
-                    text, used_url = _live_playlist()
-                data = _rewrite_playlist(text, used_url, prefix).encode('utf-8')
-                content_type = 'application/vnd.apple.mpegurl'
-
-            elif route == 'segment.ts':
-                data = _get_segment(upstream)
-                content_type = 'video/mp2t'
-
-            elif route == 'resource':
-                response = _http_get(upstream)
-                response.raise_for_status()
-                data = response.content
-                content_type = str(
-                    response.headers.get('Content-Type')
-                    or 'application/octet-stream'
-                )
-
-            else:
-                self.send_error(404)
-                return
-
-        except Exception as exc:
-            logger.error('timstreams proxy %s: %s' % (route, exc))
-            self.send_error(502)
-            return
-
-        self.send_response(200)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
-        self.end_headers()
-
-        if with_body:
-            try:
-                self.wfile.write(data)
-            except (socket.error, socket.timeout):
-                pass
-
-    def log_message(self, *args):
-        pass
+_proxy = hlsproxy.Proxy('timstreams', _LiveBackend())
 
 
 def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
@@ -1951,14 +1698,8 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
         _PROXY['media_url'] = media_url
         _PROXY['stream_page'] = source_url or stream_page
         _PROXY['referer'] = stream_page or (host + '/')
-        _PROXY['sid'] = _random_sid()
 
-        with _SEGMENT_LOCK:
-            _SEGMENT_CACHE.clear()
-
-        with _PREFETCH_COND:
-            while _PREFETCH_QUEUE:
-                _PREFETCH_QUEUE.popleft()
+        _segments.clear()
 
         with _TICKET_LOCK:
             _TICKET['url'] = ticket_url or ''
@@ -1991,47 +1732,23 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
             # precedente: il suo evento non verrebbe mai impostato.
             old_primed.set()
 
-        _start_prefetch_workers()
         _ensure_live_updater()
+        logger.info('timstreams: decodifica PNG con %s' % pngsegment.backend())
 
-        if _PROXY['server'] is None:
-            server = _ProxyServer(('127.0.0.1', 0), _ProxyHandler)
-            _PROXY['port'] = server.server_address[1]
-            _PROXY['server'] = server
-            thread = threading.Thread(target=server.serve_forever)
-            thread.daemon = True
-            thread.start()
-            logger.info('timstreams proxy avviato su 127.0.0.1:%d' % _PROXY['port'])
-            logger.info('timstreams: decodifica PNG con %s'
-                        % pngsegment.backend())
-
-        return _PROXY['port'], _PROXY['sid']
+    return _proxy.start()
 
 
 # ============================================================
 # Play
 # ============================================================
 
-def findvideos(item):
-    logger.debug()
+def play_stream(item, stream_url):
+    """Risolve e avvia la riproduzione di un flusso TimStreams.
 
-    stream_url = item.url
-    if not stream_url:
-        logger.error('timstreams: URL stream vuoto')
-        return []
-
-    try:
-        media_url, stream_page, ticket_url = _resolve_stream(stream_url)
-    except Exception as exc:
-        logger.error('timstreams: estrazione non riuscita (%s)' % exc)
-        # Non è un player TimStreams: lasciamo risolvere l'URL ai resolver
-        # già presenti nell'addon (es. Voe per i replay).
-        fallback = item.clone(url=stream_url, action='play', server='')
-        return support.server(
-            fallback, itemlist=[fallback],
-            Download=False, Videolibrary=False
-        )
-
+    Restituisce il risultato di support.server. È l'API pubblica usata anche
+    da altri canali (es. DaddyLive) che espongono flussi di questo provider.
+    """
+    media_url, stream_page, ticket_url = _resolve_stream(stream_url)
     port, sid = _start_proxy(media_url, stream_page, stream_url, ticket_url)
     _warm_up_stream()
     local_url = 'http://127.0.0.1:%d/p/%s/playlist.m3u8' % (port, sid)
@@ -2051,3 +1768,24 @@ def findvideos(item):
         play_item, itemlist=[play_item],
         Download=False, Videolibrary=False, CheckLinks=False
     )
+
+
+def findvideos(item):
+    logger.debug()
+
+    stream_url = item.url
+    if not stream_url:
+        logger.error('timstreams: URL stream vuoto')
+        return []
+
+    try:
+        return play_stream(item, stream_url)
+    except Exception as exc:
+        logger.error('timstreams: estrazione non riuscita (%s)' % exc)
+        # Non è un player TimStreams: lasciamo risolvere l'URL ai resolver
+        # già presenti nell'addon (es. Voe per i replay).
+        fallback = item.clone(url=stream_url, action='play', server='')
+        return support.server(
+            fallback, itemlist=[fallback],
+            Download=False, Videolibrary=False
+        )
