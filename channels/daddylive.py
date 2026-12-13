@@ -35,7 +35,7 @@ import re
 import threading
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
@@ -228,6 +228,13 @@ def _last_sunday(year, month):
     return 31
 
 
+def _uk_bst(value):
+    """True se l'ora locale UK indicata cade nell'ora legale britannica."""
+    bst_start = datetime(value.year, 3, _last_sunday(value.year, 3), 2, 0)
+    bst_end = datetime(value.year, 10, _last_sunday(value.year, 10), 2, 0)
+    return bst_start <= value < bst_end
+
+
 def _uk_now(now=None):
     """Ora corrente nel Regno Unito, senza dipendere dal fuso del dispositivo.
 
@@ -287,6 +294,21 @@ def _event_live(event, now=None):
                           second=0, microsecond=0)
     elapsed = (now - started).total_seconds() / 60.0
     return 0 <= elapsed < _live_minutes(event.get('category'))
+
+
+def _event_local(event):
+    """Orario dell'evento nel fuso orario del dispositivo."""
+    start = _event_minutes(event.get('time'))
+    if start is None:
+        return None
+    day = _event_day(event.get('day'))
+    if day is None:
+        day = _uk_now().date()
+    uk_time = datetime(day.year, day.month, day.day,
+                       start // 60, start % 60)
+    if _uk_bst(uk_time):
+        uk_time -= timedelta(hours=1)
+    return uk_time.replace(tzinfo=timezone.utc).astimezone()
 
 
 # Eventi in evidenza (slider della home): puntano a /stream/stream-<id>.php,
@@ -637,18 +659,26 @@ def _fetch_schedule(force=False):
 
 
 def _event_item(item, event):
-    start = event.get('time') or '--:--'
+    site_start = event.get('time') or '--:--'
+    local = _event_local(event)
+    start = local.strftime('%H:%M') if local is not None else site_start
     title = '[%s] %s' % (start, event.get('title') or 'Evento')
 
     names = [channel.get('name') for channel in event.get('channels') or []]
     lines = ['[B]%s[/B]' % start]
-    if event.get('day'):
+    if local is not None:
+        lines.append(local.strftime('%A %d %b %Y'))
+    elif event.get('day'):
         lines.append(event['day'])
     if event.get('category'):
         lines.append('Sport: %s' % event['category'])
     if names:
         lines.append('Canali: %s' % ', '.join(names))
-    lines.append('Orari del sito: UK (GMT)')
+    if local is not None:
+        zone = local.tzname() or ''
+        lines.append('Orario locale%s' % ((' (%s)' % zone) if zone else ''))
+    else:
+        lines.append('Orari del sito: UK')
 
     return item.clone(
         title=title,
@@ -657,6 +687,7 @@ def _event_item(item, event):
         channels=event.get('channels') or [],
         event_title=event.get('title') or '',
         event_time=start,
+        event_time_uk=site_start,
         sport=event.get('category') or '',
         day=event.get('day') or '',
         action='event',
