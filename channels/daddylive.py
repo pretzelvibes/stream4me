@@ -60,6 +60,42 @@ SCHEDULE_URL = host + '/index.php'
 PLAYER_URL = host + '/watch/stream-%s.php'
 XSTREAM_URL = 'https://xstream.st/dady.php?stream=DADY%s'
 
+# Domini che non portano a un flusso riproducibile da questo canale. Le
+# playlist di xstream/candyshop vengono firmate ma rispondono 403 al player,
+# mentre i provider plus elencati restituiscono pagine "shopping" o host
+# spenti/bloccati. Vengono rifiutati prima di tentare la risoluzione, così il
+# canale passa subito al provider successivo senza mostrare una sorgente che
+# poi fallisce.
+_UNSUPPORTED_HOSTS = (
+    'xstream.st',
+    'candyshop.st',
+    'optimserve.shop',
+    'liveon5.zip',
+    'videocdn-4726.website',
+    'foot2026.lat',
+    'matchora.to',
+    'gits74dwa4.45d4f5xxx.win',
+    'la18hd.su',
+    'streamxhd.com',
+    'streamxhd1.com',
+    'epiembeds.online',
+    'wikisport.wiki',
+    'streambetter.cyou',
+    'vcdn-4728.website',
+    'v4.sportsonlinne.click',
+    'dembed.cfd',
+)
+
+
+def _host_in(url, hosts=None):
+    """True se l'host dell'URL è (o è sottodominio di) uno della lista."""
+    try:
+        host = urlparse(url).netloc.lower().split('@')[-1].split(':')[0]
+    except Exception:
+        return False
+    return any(host == bad or host.endswith('.' + bad)
+               for bad in (hosts or _UNSUPPORTED_HOSTS))
+
 # TimStreams pubblica i suoi canali su prodigyliquise.ddns.net/<slug>: la
 # pagina contiene un <meta name="tk"> che permette di decodificare il ticket
 # e ottenere la playlist HLS vera e propria. È l'unico provider risultato
@@ -855,6 +891,8 @@ def _plus_player_url(channel_id):
 
     target = urljoin(page_url, html_unescape(match.group(1)))
     parsed = urlparse(target)
+    if _host_in(target):
+        raise IOError('provider plus non supportato (%s)' % parsed.netloc)
     if parsed.netloc not in (TIMS_PLAYER_HOST, 'ehgembxe.cfd'):
         raise IOError('provider plus non supportato (%s)' % parsed.netloc)
 
@@ -876,6 +914,9 @@ def _xstream_urls(channel_id):
     tentativo ripetiamo senza header.
     """
     url = XSTREAM_URL % str(channel_id)
+    if _host_in(url):
+        raise IOError('provider non supportato (%s)'
+                      % urlparse(url).netloc)
     referers = (
         PLAYER_URL % str(channel_id),
         '',
@@ -1083,6 +1124,10 @@ def findvideos(item):
                     % (channel_id, exc))
 
     for player_url in candidates:
+        if _host_in(player_url):
+            logger.info('daddylive: provider non supportato per il canale '
+                        '%s (%s)' % (channel_id, urlparse(player_url).netloc))
+            continue
         try:
             from channels import timstreams
             logger.info('daddylive: riproduzione canale %s da TimStreams (%s)'

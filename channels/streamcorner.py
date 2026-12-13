@@ -1267,8 +1267,12 @@ def _playable(url):
 # c'e' alcun URL media e serve eseguire il browser per ottenerlo. Le pagine
 # Home (amazon/taifood) e il resolver di cinevid non sono quindi risolvibili
 # in Python e vanno nascosti invece di mostrare un server che poi fallisce.
+# getsugatensho.sbs copre anche i wrapper amazon.com.* e sportsembed.*, che
+# espongono un token verso manifest DASH quasi sempre protetti (cenc/DRM);
+# pandecocogaming.sbs usa lo stesso schema (token -> DASH cenc).
 _JS_ONLY_EMBED_HOSTS = (
-    'amazon.com.getsugatensho.sbs',
+    'getsugatensho.sbs',
+    'pandecocogaming.sbs',
     'taifood-blog.asia',
     'cinevid.sbs',
 )
@@ -1280,14 +1284,15 @@ _IMAGE_HLS_HOSTS = ()
 
 # Embed che non portano a un flusso riproducibile: 104game non espone alcun
 # media, streamec risolve verso edgestream3.pro che risponde 403 a ogni
-# richiesta. candyshop/embedme non sono piu' qui: il 403 era causato dal token
-# di scadenza (\u0026e=...) perso in fase di parsing, ora gestito da
-# _decode_js_escapes(). Se edgestream3 torna disponibile basta togliere
-# l'host da questa lista.
+# richiesta, streambetter mostra una pagina vuota senza player. candyshop/
+# embedme non sono piu' qui: il 403 era causato dal token di scadenza
+# (\u0026e=...) perso in fase di parsing, ora gestito da _decode_js_escapes().
+# Se edgestream3 torna disponibile basta togliere l'host da questa lista.
 _CDN_BLOCKED_HOSTS = (
     '104game.click',
     'streamec.st',
     'edgestream3.pro',
+    'streambetter.cyou',
 )
 
 _UNSUPPORTED_EMBED_HOSTS = (_JS_ONLY_EMBED_HOSTS + _IMAGE_HLS_HOSTS +

@@ -57,6 +57,61 @@ _CACHE = {}
 _PRIMARY_RETRY = 300.0
 _primary_retry_at = 0.0
 
+# Player/provider che questo canale non sa risolvere (pagine solo-JS, wrapper
+# a token verso DASH/DRM, host spenti o che rispondono 403). Se una sorgente
+# punta a uno di questi domini viene nascosta dalla lista. voe.sx non è qui:
+# i replay vengono passati ai resolver generici dell'addon.
+_UNSUPPORTED_HOSTS = (
+    'xstream.st',
+    'candyshop.st',
+    'optimserve.shop',
+    'liveon5.zip',
+    'videocdn-4726.website',
+    'foot2026.lat',
+    'matchora.to',
+    'gits74dwa4.45d4f5xxx.win',
+    'la18hd.su',
+    'streamxhd.com',
+    'streamxhd1.com',
+    'epiembeds.online',
+    'wikisport.wiki',
+    'streambetter.cyou',
+    'vcdn-4728.website',
+    'v4.sportsonlinne.click',
+    'dembed.cfd',
+    'getsugatensho.sbs',
+    'pandecocogaming.sbs',
+    'taifood-blog.asia',
+    'cinevid.sbs',
+    '104game.click',
+    'streamec.st',
+    'edgestream3.pro',
+)
+
+
+def _host_in(url, hosts=None):
+    """True se l'host dell'URL è (o è sottodominio di) uno della lista."""
+    try:
+        host = urlparse(url).netloc.lower().split('@')[-1].split(':')[0]
+    except Exception:
+        return False
+    return any(host == bad or host.endswith('.' + bad)
+               for bad in (hosts or _UNSUPPORTED_HOSTS))
+
+
+def _stream_supported(stream):
+    """True se la sorgente ha un URL su un dominio risolvibile."""
+    if not isinstance(stream, dict) or stream.get('vip'):
+        return False
+    url = (stream.get('url') or '').strip()
+    return bool(url) and not _host_in(url)
+
+
+def _source_supported(source):
+    """True se almeno una sorgente del canale/evento è riproducibile."""
+    return any(_stream_supported(stream)
+               for stream in (source or {}).get('streams') or [])
+
 
 def _set_active_host(candidate):
     """Rende attivo il dominio che ha risposto, così i referer lo seguono."""
@@ -488,7 +543,7 @@ def all_events(item):
     catalog = get_catalog()
     lookup = _genre_lookup(catalog)
     eventlist = sorted(
-        catalog['events'],
+        (event for event in catalog['events'] if _source_supported(event)),
         key=lambda event: parse_time(event.get('time'))
     )
     return [_event_item(item, event, lookup) for event in eventlist]
@@ -500,7 +555,7 @@ def featured_events(item):
     lookup = _genre_lookup(catalog)
     eventlist = [
         event for event in catalog['events']
-        if event.get('featured') is True
+        if event.get('featured') is True and _source_supported(event)
     ]
     eventlist.sort(key=lambda event: parse_time(event.get('time')))
     return [_event_item(item, event, lookup) for event in eventlist]
@@ -509,9 +564,11 @@ def featured_events(item):
 def genres(item):
     logger.debug()
     catalog = get_catalog()
-    # Mostriamo solo gli sport che hanno almeno un evento in programma:
-    # evita voci vuote o duplicate (es. i due generi "TBA").
-    used = set(str(event.get('genre')) for event in catalog['events'])
+    # Mostriamo solo gli sport che hanno almeno un evento in programma e con
+    # una sorgente supportata: evita voci vuote o duplicate (es. i due
+    # generi "TBA").
+    used = set(str(event.get('genre')) for event in catalog['events']
+               if _source_supported(event))
 
     itemlist = []
     for genre in catalog['genres']:
@@ -565,6 +622,8 @@ def events(item):
 
     eventlist = []
     for event in catalog['events']:
+        if not _source_supported(event):
+            continue
         if genre_id not in ('', None) and str(event.get('genre')) != str(genre_id):
             continue
         if sub_id not in ('', None) and str(event.get('sub_genre')) != str(sub_id):
@@ -624,7 +683,7 @@ def channels(item):
     for channel in data.get('channels') or []:
         if genre_id not in ('', None) and str(channel.get('genre')) != str(genre_id):
             continue
-        if not channel.get('streams'):
+        if not _source_supported(channel):
             continue
         itemlist.append(_channel_item(
             item, channel, genres_map.get(str(channel.get('genre')), '')
@@ -639,6 +698,7 @@ def replays(item):
     itemlist = [
         _replay_item(item, replay)
         for replay in (_api('/replays').get('replays') or [])
+        if _source_supported(replay)
     ]
     itemlist.sort(key=lambda it: it.title.lower())
     return itemlist
@@ -682,10 +742,7 @@ def streams(item):
     itemlist = []
     for index, stream in enumerate(source.get('streams') or []):
         url = stream.get('url') or ''
-        if not url:
-            continue
-        # Le sorgenti VIP richiedono un account: non sono riproducibili senza login.
-        if stream.get('vip'):
+        if not url or not _stream_supported(stream):
             continue
         name = stream.get('name') or 'Sorgente %d' % (index + 1)
         itemlist.append(item.clone(
