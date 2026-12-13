@@ -35,6 +35,7 @@ import re
 import threading
 import time
 import unicodedata
+from datetime import datetime, timedelta
 from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
@@ -161,6 +162,132 @@ _CHANNEL_LINK_RE = re.compile(
     r'<a[^>]*href="[^"]*?watch\.php\?id=(\d+)"[^>]*>(.*?)</a>', re.S | re.I)
 _CHANNEL_TITLE_RE = re.compile(r'title="([^"]*)"', re.I)
 _CLOCK_SUFFIX_RE = re.compile(r'\s*\d{1,2}:\d{2}\s*$')
+
+# Il calendario riporta solo l'ora di inizio (UK/GMT), non quella di fine.
+# Per mostrare gli eventi davvero in corso stimiamo la durata dalla categoria:
+# terminata la finestra l'evento sparisce, quindi niente partite di stamattina
+# o incontri che iniziano stasera.
+_EVENT_DAY_RE = re.compile(
+    r'(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\s+(\d{4})')
+_EVENT_MONTHS = {
+    'jan': 1, 'feb': 2, 'mar': 3, 'apr': 4, 'may': 5, 'jun': 6,
+    'jul': 7, 'aug': 8, 'sep': 9, 'oct': 10, 'nov': 11, 'dec': 12,
+}
+_LIVE_MINUTES = (
+    ('tv show', 60),
+    ('cricket', 300),
+    ('golf', 300),
+    ('cycling', 240),
+    ('nfl', 210),
+    ('am. football', 210),
+    ('baseball', 210),
+    ('soccer', 120),
+    ('futsal', 120),
+    ('premiership', 120),
+    ('championship', 120),
+    ('tennis', 180),
+    ('basketball', 150),
+    ('ice hockey', 150),
+    ('volleyball', 120),
+    ('handball', 120),
+    ('rugby', 120),
+    ('mma', 180),
+    ('wrestling', 180),
+    ('boxing', 180),
+    ('darts', 180),
+    ('athletics', 120),
+    ('badminton', 120),
+    ('squash', 120),
+    ('lacrosse', 120),
+    ('gaa', 120),
+    ('floorball', 120),
+    ('horse racing', 180),
+    ('equestrian', 180),
+    ('sailing', 180),
+    ('ski', 120),
+    ('biathlon', 120),
+    ('cross country', 120),
+    ('winter sports', 120),
+    ('ice skating', 180),
+    ('water sports', 180),
+)
+_DEFAULT_LIVE_MINUTES = 150
+
+
+def _last_sunday(year, month):
+    day = 31
+    while day > 0:
+        try:
+            value = datetime(year, month, day)
+        except ValueError:
+            day -= 1
+            continue
+        if value.weekday() == 6:
+            return day
+        day -= 1
+    return 31
+
+
+def _uk_now(now=None):
+    """Ora corrente nel Regno Unito, senza dipendere dal fuso del dispositivo.
+
+    Il calendario DaddyLive usa l'ora UK: GMT in inverno e BST (UTC+1) da
+    fine marzo a fine ottobre. ZoneInfo non e' sempre disponibile in Kodi,
+    quindi l'offset viene calcolato con le regole europee.
+    """
+    now = now or datetime.utcnow()
+    bst_start = datetime(now.year, 3, _last_sunday(now.year, 3), 1, 0)
+    bst_end = datetime(now.year, 10, _last_sunday(now.year, 10), 1, 0)
+    if bst_start <= now < bst_end:
+        now += timedelta(hours=1)
+    return now
+
+
+def _event_minutes(value):
+    match = re.match(r'^\s*(\d{1,2}):(\d{2})', str(value or ''))
+    if not match:
+        return None
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if hours > 23 or minutes > 59:
+        return None
+    return hours * 60 + minutes
+
+
+def _event_day(value):
+    match = _EVENT_DAY_RE.search(value or '')
+    if not match:
+        return None
+    month = _EVENT_MONTHS.get(match.group(2)[:3].lower())
+    if not month:
+        return None
+    try:
+        return datetime(int(match.group(3)), month, int(match.group(1))).date()
+    except ValueError:
+        return None
+
+
+def _live_minutes(category):
+    category = (category or '').lower()
+    for keyword, minutes in _LIVE_MINUTES:
+        if keyword in category:
+            return minutes
+    return _DEFAULT_LIVE_MINUTES
+
+
+def _event_live(event, now=None):
+    """True se l'evento e' iniziato e non ha ancora superato la sua finestra."""
+    now = now or _uk_now()
+    day = _event_day(event.get('day'))
+    if day is not None and day != now.date():
+        return False
+    start = _event_minutes(event.get('time'))
+    if start is None:
+        return False
+    started = now.replace(hour=start // 60, minute=start % 60,
+                          second=0, microsecond=0)
+    elapsed = (now - started).total_seconds() / 60.0
+    return 0 <= elapsed < _live_minutes(event.get('category'))
+
 
 # Eventi in evidenza (slider della home): puntano a /stream/stream-<id>.php,
 # ossia la variante PPV. Anche questi id rispondono su xstream come DADY<id>.
@@ -692,11 +819,13 @@ def events(item):
                                 'Calendario eventi non disponibile. Riprova più tardi.')
         return []
 
+    now = _uk_now()
     selected = [event for event in all_events
-                if not sport or event.get('category') == sport]
+                if (not sport or event.get('category') == sport)
+                and _event_live(event, now)]
     if not selected:
         platformtools.dialog_ok('DaddyLive',
-                                'Nessun evento in programma al momento.')
+                                'Nessun evento live in questo momento.')
         return []
     return [_event_item(item, event) for event in selected]
 
@@ -711,15 +840,17 @@ def sports(item):
                                 'Calendario eventi non disponibile. Riprova più tardi.')
         return []
 
+    now = _uk_now()
+    live_events = [event for event in all_events if _event_live(event, now)]
     counts = {}
-    for event in all_events:
+    for event in live_events:
         category = event.get('category') or ''
         counts[category] = counts.get(category, 0) + 1
 
     itemlist = [item.clone(
-        title='Tutti gli eventi (%d)' % len(all_events),
-        fulltitle='Tutti gli eventi',
-        plot='%d eventi in programma' % len(all_events),
+        title='Tutti gli eventi (%d)' % len(live_events),
+        fulltitle='Tutti gli eventi live',
+        plot='%d eventi live in questo momento' % len(live_events),
         sport='',
         action='events',
         kind='sport'
@@ -731,7 +862,7 @@ def sports(item):
         itemlist.append(item.clone(
             title='%s (%d)' % (category, count),
             fulltitle=category,
-            plot='%d eventi' % count,
+            plot='%d eventi live' % count,
             sport=category,
             action='events',
             kind='sport'
