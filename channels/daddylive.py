@@ -675,8 +675,7 @@ def _event_item(item, event):
     if names:
         lines.append('Canali: %s' % ', '.join(names))
     if local is not None:
-        zone = local.tzname() or ''
-        lines.append('Orario locale%s' % ((' (%s)' % zone) if zone else ''))
+        lines.append('Orario locale')
     else:
         lines.append('Orari del sito: UK')
 
