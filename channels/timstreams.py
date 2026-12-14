@@ -1188,6 +1188,8 @@ _LIVE = {
     'priming': False,      # primo riempimento in corso
     'primed': threading.Event(),
     'last_full': 0.0,      # ultima risoluzione completa
+    'full_retry': 0,       # risoluzioni complete consecutive senza novità
+    'frozen_noticed': False,  # blocco già segnalato per questo stream
     'generation': 0,       # cambia ad ogni nuovo stream
     'thread': None,
     'thread_gen': -1
@@ -1203,7 +1205,9 @@ _TICKET_TIMEOUT = (10, 15)  # il ticket a volte impiega 2-4 s
 _LIVE_INTERVAL = 0.5       # passo del thread di aggiornamento
 _LIVE_REFRESH_EVERY = 2.0  # ogni quanto chiedere una finestra nuova
 _LIVE_IDLE = 30.0          # senza richieste del player l'updater si ferma
-_LIVE_FULL_EVERY = 6.0     # non riprovare la pagina troppo spesso
+_LIVE_FULL_EVERY = 6.0     # attesa base fra due risoluzioni complete
+_LIVE_FULL_BACKOFF = 60.0  # attesa massima quando la finestra resta ferma
+_LIVE_FROZEN_RETRIES = 4   # full resolve identiche prima di segnalare il blocco
 _LIVE_PRIME_TRIES = 3
 _LIVE_PRIME_WAIT = 25.0
 
@@ -1326,13 +1330,16 @@ def _live_publish(text, base_url):
     Il server consegna quattro segmenti per volta, che si sovrappongono alla
     finestra precedente: accumulandoli la playlist locale resta più lunga di
     una singola finestra, così il player ha sempre da dove ripartire.
+
+    Restituisce True se la finestra è avanzata: serve all'updater per capire
+    se una risoluzione completa ha prodotto qualcosa di nuovo.
     """
     global _LIVE_URLS
 
     entries = _playlist_entries(text, base_url)
     now = time.time()
     if not entries:
-        return
+        return False
 
     with _LIVE_LOCK:
         newest = entries[-1][0]
@@ -1342,7 +1349,7 @@ def _live_publish(text, base_url):
             # player con una playlist vecchia. Un salto enorme invece è un
             # riavvio della numerazione lato server e va accettato.
             if _LIVE['sequence'] - newest < 1000:
-                return
+                return False
 
         known = dict((seq, (duration, url))
                      for seq, duration, url in _LIVE['segments'])
@@ -1379,7 +1386,11 @@ def _live_publish(text, base_url):
             _LIVE['target'] = target
         _LIVE['fetched_at'] = now
         if changed:
+            # La finestra è avanzata: il feed non è fermo, quindi si tornano
+            # a fare le risoluzioni complete alla cadenza normale.
             _LIVE['changed_at'] = now
+            _LIVE['full_retry'] = 0
+            _LIVE['frozen_noticed'] = False
         _LIVE['failures'] = 0
 
     _LIVE_URLS = set(url for _seq, _duration, url in segments)
@@ -1387,6 +1398,7 @@ def _live_publish(text, base_url):
     # La deduplica per URL evita di riscaricare i segmenti già presenti;
     # quelli vecchi restano in coda solo se sono ancora nella finestra.
     _segments.prefetch([url for _seq, _duration, url in segments])
+    return changed
 
 
 def _ticket_reset():
@@ -1474,13 +1486,38 @@ def _full_resolve(gen):
 
         _PROXY['media_url'] = media_url
         _PROXY['referer'] = referer or _PROXY['referer']
-        logger.info('timstreams: URL stream aggiornato')
-        return _fetch_playlist_once(media_url)
+
+        # Il token cambia a ogni risoluzione anche quando la finestra servita è
+        # la stessa: logghiamo solo se la playlist è realmente avanzata, così
+        # un feed fermo non riempie kodi.log.
+        result = _fetch_playlist_once(media_url)
+        with _LIVE_LOCK:
+            previous = _LIVE['sequence']
+        entries = _playlist_entries(result[0], result[1])
+        newest = entries[-1][0] if entries else -1
+        if previous < 0 or newest > previous:
+            logger.info('timstreams: URL stream aggiornato')
+        return result
 
 
 def _mark_full():
     with _LIVE_LOCK:
         _LIVE['last_full'] = time.time()
+
+
+def _full_interval(retry):
+    """Attesa fra due risoluzioni complete.
+
+    Finché la finestra resta ferma si raddoppia (6 -> 12 -> 24 -> 48 s) fino
+    al massimo: un feed bloccato lato provider non ha motivo di essere
+    interrogato ogni sei secondi. Il contatore torna a zero appena la
+    playlist avanza (vedi _live_publish).
+    """
+    try:
+        retry = max(0, min(int(retry), 8))
+    except (TypeError, ValueError):
+        retry = 0
+    return min(_LIVE_FULL_EVERY * (2 ** retry), _LIVE_FULL_BACKOFF)
 
 
 def _full_resolve_worker(gen):
@@ -1491,22 +1528,51 @@ def _full_resolve_worker(gen):
     intanto possono ricominciare a funzionare da soli.
     """
     result = None
+    error = None
     try:
         result = _full_resolve(gen)
     except Exception as exc:
-        with _LIVE_LOCK:
-            if gen == _LIVE['generation']:
-                _LIVE['failures'] += 1
-        logger.info('timstreams: risoluzione completa non riuscita (%s)' % exc)
+        error = exc
+
+    advanced = False
     if result is not None:
         text, base_url = result
         with _LIVE_LOCK:
             stale = gen != _LIVE['generation']
         if not stale:
-            _live_publish(text, base_url)
+            advanced = _live_publish(text, base_url)
+
+    notice = False
     with _LIVE_LOCK:
         if gen == _LIVE['generation']:
+            if error is not None:
+                _LIVE['failures'] += 1
+            if not advanced:
+                # Qualunque tentativo che non porta una finestra nuova fa
+                # crescere l'attesa, così un provider bloccato non viene
+                # interrogato ogni pochi secondi.
+                _LIVE['full_retry'] += 1
+                retries = _LIVE['full_retry']
+                now = time.time()
+                stuck_for = now - (_LIVE['changed_at']
+                                   or _LIVE['started_at'] or now)
+                if (error is None and retries >= _LIVE_FROZEN_RETRIES
+                        and not _LIVE['frozen_noticed']):
+                    _LIVE['frozen_noticed'] = True
+                    notice = True
             _LIVE['full_busy'] = False
+
+    if error is not None:
+        logger.info('timstreams: risoluzione completa non riuscita (%s)' % error)
+    if notice:
+        # Un solo avviso per stream: da qui in poi si continua a interrogare
+        # il provider a bassa frequenza e la riproduzione riparte da sola
+        # quando sblocca il feed.
+        logger.info(
+            'timstreams: flusso fermo lato provider '
+            '(finestra ferma da %.0f s, ritentativi ogni %.0f s)'
+            % (stuck_for, _full_interval(retries))
+        )
 
 
 def _start_full_resolve(gen):
@@ -1538,7 +1604,8 @@ def _live_update():
         _LIVE['last_try'] = now
         gen = _LIVE['generation']
         stale_for = now - (_LIVE['changed_at'] or _LIVE['started_at'] or now)
-        can_full = now - _LIVE['last_full'] >= _LIVE_FULL_EVERY
+        can_full = (now - _LIVE['last_full'] >=
+                    _full_interval(_LIVE['full_retry']))
 
     try:
         result = _refresh_stream(gen)
@@ -1782,6 +1849,8 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
             _LIVE['target'] = 4.0
             _LIVE['primed'] = threading.Event()
             _LIVE['last_full'] = 0.0
+            _LIVE['full_retry'] = 0
+            _LIVE['frozen_noticed'] = False
             _LIVE['generation'] += 1
             _LIVE_URLS = set()
         if old_primed is not None:
