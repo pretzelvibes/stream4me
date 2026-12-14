@@ -35,6 +35,7 @@ import re
 import threading
 import time
 import unicodedata
+from concurrent import futures
 from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
@@ -900,6 +901,37 @@ def sports(item):
     return itemlist
 
 
+def _supported_channels(channels):
+    """Filtra i canali dell'evento tenendo solo quelli con una sorgente.
+
+    Il catalogo TimStreams è già in cache e non costa rete; il widget /plus/
+    viene interrogato solo per gli altri canali, in parallelo e con cache.
+    L'ordine originale del calendario viene mantenuto.
+    """
+    if not channels:
+        return []
+
+    results = [False] * len(channels)
+    pending = []
+    for index, channel in enumerate(channels):
+        name = channel.get('name') or ''
+        if name and _tims_urls_for_name(name):
+            results[index] = True
+        else:
+            pending.append(index)
+
+    if pending:
+        with futures.ThreadPoolExecutor(max_workers=4) as executor:
+            checked = list(executor.map(
+                lambda index: _plus_supported(channels[index].get('id')),
+                pending))
+        for index, supported in zip(pending, checked):
+            results[index] = supported
+
+    return [channel for channel, supported in zip(channels, results)
+            if supported]
+
+
 def event(item):
     logger.debug()
     channels = item.__dict__.get('channels') or []
@@ -911,8 +943,19 @@ def event(item):
     event_title = item.__dict__.get('event_title') or item.title
     start = item.__dict__.get('event_time') or ''
 
+    # Le sorgenti non riproducibili non vengono mostrate: un canale senza
+    # corrispondenza nel catalogo TimStreams e senza un widget plus valido
+    # non si può aprire, quindi sarebbe solo una voce che fallisce.
+    supported = _supported_channels(channels)
+    if not supported:
+        logger.info('daddylive: evento senza sorgenti supportate (%s)'
+                    % event_title)
+        platformtools.dialog_ok('DaddyLive',
+                                'Nessuna sorgente supportata per questo evento.')
+        return []
+
     itemlist = []
-    for channel in channels:
+    for channel in supported:
         name = channel.get('name') or ('Canale %s' % channel.get('id'))
         lines = []
         if start:
@@ -1036,13 +1079,13 @@ def _tims_urls_for_name(name):
     return list(_tims_catalog().get(key) or [])
 
 
-def _plus_player_url(channel_id):
+def _plus_player_url(channel_id, timeout=(5, 12)):
     """Pagina player puntata dal widget /plus/ del canale indicato."""
     page_url = _PLUS_URL % str(channel_id)
     response = _http_get(page_url,
                          headers={'Referer': host + '/watch.php?id=%s'
                                                % str(channel_id)},
-                         timeout=(5, 12), retries=0)
+                         timeout=timeout, retries=0)
     response.raise_for_status()
 
     match = re.search(r'<iframe[^>]*src="([^"]+)"',
@@ -1064,6 +1107,37 @@ def _plus_player_url(channel_id):
         raise IOError('slug player plus non aggiornato (%s)' % slug)
 
     return target
+
+
+# Un canale è mostrabile solo se ha almeno una sorgente riproducibile: il
+# nome nel catalogo TimStreams oppure il widget /plus/ su un provider
+# supportato. Il controllo plus costa una richiesta, quindi va in cache: la
+# lista dei canali di un evento viene ricostruita a ogni apertura.
+_PLUS_TTL = 5 * 60
+_PLUS_LOCK = threading.Lock()
+_PLUS_CACHE = {}
+
+
+def _plus_supported(channel_id):
+    """True se il widget /plus/ punta a un provider supportato."""
+    key = str(channel_id or '')
+    if not key:
+        return False
+    now = time.time()
+    with _PLUS_LOCK:
+        cached = _PLUS_CACHE.get(key)
+        if cached and now - cached[0] < _PLUS_TTL:
+            return cached[1]
+
+    try:
+        _plus_player_url(key, timeout=(3, 6))
+        supported = True
+    except Exception:
+        supported = False
+
+    with _PLUS_LOCK:
+        _PLUS_CACHE[key] = (now, supported)
+    return supported
 
 
 def _xstream_urls(channel_id):
