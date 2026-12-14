@@ -819,7 +819,17 @@ def _extract_media_playlist(url, referer):
     Segue un eventuale master playlist fino alla playlist multimediale.
     Restituisce (url_playlist, testo).
     """
-    text = _http_get(url, referer=referer, timeout=(5, 15)).text
+    def fetch(target):
+        response = _http_get(target, referer=referer, timeout=(5, 15))
+        # Il CDN pu� rispondere 404 con un corpo di poche righe: senza questo
+        # controllo il testo verrebbe pubblicato come playlist.
+        response.raise_for_status()
+        text = response.text
+        if not _is_playlist(text):
+            raise IOError('risposta non HLS (%d byte)' % len(text or ''))
+        return text
+
+    text = fetch(url)
     for _ in range(3):
         if '#EXT-X-STREAM-INF' not in text and '#EXT-X-MEDIA:' not in text:
             return url, text
@@ -831,7 +841,7 @@ def _extract_media_playlist(url, referer):
         if not variant:
             return url, text
         url = urljoin(url, variant)
-        text = _http_get(url, referer=referer, timeout=(5, 15)).text
+        text = fetch(url)
     return url, text
 
 
@@ -1212,6 +1222,25 @@ _LIVE_PRIME_TRIES = 3
 _LIVE_PRIME_WAIT = 25.0
 
 
+def _is_playlist(text):
+    """True se il testo � un manifest HLS e non una pagina d'errore.
+
+    I CDN rispondono a volte con un corpo di poche righe ("Not Found") anche
+    senza uno stato HTTP di errore: senza questo controllo quel testo verrebbe
+    trattato come playlist, generando segmenti con durata zero.
+    """
+    return bool(text) and '#EXTM3U' in text[:200]
+
+
+def _is_media_playlist(text):
+    """True se il testo � una playlist multimediale (non un master)."""
+    if not _is_playlist(text):
+        return False
+    if '#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text:
+        return False
+    return '#EXTINF' in text
+
+
 def _fetch_playlist_once(url):
     """Legge una playlist senza rifare la risoluzione completa.
 
@@ -1222,7 +1251,10 @@ def _fetch_playlist_once(url):
     if response.status_code in (403, 404, 410):
         raise IOError('playlist non disponibile (%s)' % response.status_code)
     response.raise_for_status()
-    return response.text, (response.url or url)
+    text = response.text
+    if not _is_playlist(text):
+        raise IOError('risposta non HLS (%d byte)' % len(text or ''))
+    return text, (response.url or url)
 
 
 def _playlist_entries(text, base_url):
@@ -1238,6 +1270,7 @@ def _playlist_entries(text, base_url):
         sequence = 0
     entries = []
     duration = 0.0
+    index = 0
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -1250,11 +1283,18 @@ def _playlist_entries(text, base_url):
             continue
         if stripped.startswith('#'):
             continue
-        entries.append((
-            sequence + len(entries),
-            duration,
-            urljoin(base_url, stripped)
-        ))
+        # Un segmento senza durata valida non va mai pubblicato: il player
+        # calcola l'anticipo live dividendo per la durata del segmento e un
+        # valore zero lo farebbe terminare (divisione per zero in
+        # inputstream.adaptive).
+        if duration > 0:
+            entries.append((
+                sequence + index,
+                duration,
+                urljoin(base_url, stripped)
+            ))
+        index += 1
+        duration = 0.0
     return entries
 
 
@@ -1453,7 +1493,7 @@ def _refresh_stream(gen=None):
         _ticket_reset()
         return None
 
-    if not text or '#EXT-X-STREAM-INF' in text:
+    if not _is_media_playlist(text):
         return None
 
     if gen is not None:
