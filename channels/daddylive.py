@@ -168,6 +168,26 @@ _CHANNEL_LINK_RE = re.compile(
 _CHANNEL_TITLE_RE = re.compile(r'title="([^"]*)"', re.I)
 _CLOCK_SUFFIX_RE = re.compile(r'\s*\d{1,2}:\d{2}\s*$')
 
+# Il calendario antepone a titoli e categorie un'emoji dello sport e la
+# bandiera dei partecipanti. Nella lista Kodi sono solo rumore: le togliamo
+# insieme ai selettori di variazione e ai tag delle bandiere.
+_EMOJI_RE = re.compile(
+    '['
+    '\u2600-\u27bf'          # simboli, dingbat e prime emoji
+    '\u2b00-\u2bff'          # frecce e forme aggiuntive
+    '\U0001f000-\U0001faff'  # emoji, pittogrammi e bandiere
+    '\U000e0020-\U000e007f'  # tag usati dalle bandiere
+    '\ufe0e\ufe0f'           # selettori di presentazione
+    '\u20e3'                 # keycap
+    '\u200d'                 # zero width joiner
+    ']+'
+)
+
+# Le partite senza emittente riportano un canale segnaposto che non ha
+# nessuno stream: se lo tenessimo, l'evento comparirebbe in lista per poi
+# fallire all'apertura.
+_PLACEHOLDER_CHANNEL_RE = re.compile(r'^\s*channel not listed', re.I)
+
 # Il calendario riporta solo l'ora di inizio (UK/GMT), non quella di fine.
 # Per mostrare gli eventi davvero in corso stimiamo la durata dalla categoria:
 # terminata la finestra l'evento sparisce, quindi niente partite di stamattina
@@ -398,9 +418,28 @@ def _http_get(url, headers=None, timeout=(6, 20), retries=1):
 # ============================================================
 
 def _clean_text(value):
-    value = html_unescape(value or '')
+    # Il sito codifica alcune entità due volte ("A&amp;amp;M"): un solo
+    # passaggio lascerebbe "A&amp;M" visibile nella lista.
+    value = value or ''
+    for _ in range(3):
+        unescaped = html_unescape(value)
+        if unescaped == value:
+            break
+        value = unescaped
     value = _TAG_RE.sub(' ', value)
     return re.sub(r'\s+', ' ', value).strip()
+
+
+def _clean_label(value):
+    """Testo per la UI: senza emoji o bandiere e con gli spazi compatti."""
+    value = _EMOJI_RE.sub(' ', _clean_text(value))
+    return re.sub(r'\s+', ' ', value).strip()
+
+
+def _event_title(value):
+    """Titolo dell'evento senza emoji e senza spazi prima dei due punti."""
+    value = re.sub(r'\s+:\s*', ': ', _clean_label(value))
+    return value.strip(' -:')
 
 
 def _is_italian(title, attr_title=''):
@@ -538,7 +577,7 @@ def _parse_schedule(html):
             day = _clean_text(match.group('day'))
             continue
         if match.group('category') is not None:
-            category = _clean_text(match.group('category'))
+            category = _clean_label(match.group('category'))
             if category and category not in sports:
                 sports.append(category)
             continue
@@ -550,13 +589,15 @@ def _parse_schedule(html):
             channel_id = link.group(1)
             if channel_id in seen_ids:
                 continue
-            seen_ids.add(channel_id)
             match_name = _CHANNEL_TITLE_RE.search(link.group(0))
-            name = _clean_text(match_name.group(1) if match_name else '')
+            name = _clean_label(match_name.group(1) if match_name else '')
             if not name:
-                name = _clean_text(link.group(2))
+                name = _clean_label(link.group(2))
+            if _PLACEHOLDER_CHANNEL_RE.match(name):
+                continue
             if not name:
                 name = 'Canale %s' % channel_id
+            seen_ids.add(channel_id)
             channels.append({'id': channel_id, 'name': name})
 
         # Senza canali l'evento non è riproducibile: lo saltiamo.
@@ -567,12 +608,12 @@ def _parse_schedule(html):
         start = (match_time.group(1) if match_time else '').strip()
 
         match_title = _EVENT_TITLE_RE.search(block)
-        title = _clean_text(match_title.group(1) if match_title else '')
+        title = _event_title(match_title.group(1) if match_title else '')
         if not title:
             match_attr = _EVENT_ATTR_RE.search(block)
-            title = _clean_text(match_attr.group(1) if match_attr else '')
+            title = _event_title(match_attr.group(1) if match_attr else '')
             # Il data-title termina con l'orario di inizio.
-            title = _CLOCK_SUFFIX_RE.sub('', title)
+            title = _event_title(_CLOCK_SUFFIX_RE.sub('', title))
         if not title:
             title = 'Evento %s' % (start or '')
 
@@ -607,10 +648,10 @@ def _parse_featured(html):
 
         block = match.group(2) or ''
         match_title = _FEATURED_TITLE_RE.search(block)
-        title = _clean_text(match_title.group(1) if match_title else '')
+        title = _event_title(match_title.group(1) if match_title else '')
         if not title:
             match_alt = _FEATURED_ALT_RE.search(block)
-            title = _clean_text(match_alt.group(1) if match_alt else '')
+            title = _event_title(match_alt.group(1) if match_alt else '')
         if not title:
             title = 'Evento %s' % channel_id
 
@@ -670,7 +711,11 @@ def _event_item(item, event):
     start = local.strftime('%H:%M') if local is not None else site_start
     title = '[%s] %s' % (start, event.get('title') or 'Evento')
 
-    names = [channel.get('name') for channel in event.get('channels') or []]
+    names = []
+    for channel in event.get('channels') or []:
+        name = channel.get('name')
+        if name and name not in names:
+            names.append(name)
     lines = ['[B]%s[/B]' % start]
     if local is not None:
         lines.append(local.strftime('%A %d %b %Y'))
@@ -680,10 +725,6 @@ def _event_item(item, event):
         lines.append('Sport: %s' % event['category'])
     if names:
         lines.append('Canali: %s' % ', '.join(names))
-    if local is not None:
-        lines.append('Orario locale')
-    else:
-        lines.append('Orari del sito: UK')
 
     return item.clone(
         title=title,
@@ -833,8 +874,7 @@ def featured(item):
         itemlist.append(item.clone(
             title=title,
             fulltitle=title,
-            plot='Evento in evidenza DaddyLive (PPV)\nStream ID: %s'
-                 % event.get('id'),
+            plot='',
             thumbnail=event.get('thumbnail') or '',
             item_id=event.get('id') or '',
             channel_name=title,
@@ -966,7 +1006,6 @@ def event(item):
         if start:
             lines.append('[B]%s[/B]' % start)
         lines.append(event_title)
-        lines.append('Canale %s' % channel.get('id'))
         itemlist.append(item.clone(
             title=name,
             fulltitle=name,
