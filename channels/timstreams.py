@@ -8,6 +8,7 @@ import calendar
 import re
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta
 
 
@@ -1788,14 +1789,98 @@ def _live_playlist():
     return text, base_url
 
 
+# ------------------------------------------------------------
+# Diagnostico di banda
+# ------------------------------------------------------------
+# TimStreams serve il flusso in una sola variante da 7-9 Mbit/s: se la linea
+# non tiene il passo il player si svuota e Kodi mostra stalli senza spiegare
+# perché. Misuriamo i download già in corso (nessun traffico aggiuntivo) e,
+# se la media è più lenta della durata dei segmenti, avvisiamo una volta per
+# sessione: così l'utente sa che il limite è la connessione, non l'addon.
+
+_BW_LOCK = threading.Lock()
+_BW_SAMPLES = deque(maxlen=5)
+_BW = {'notified': False, 'logged': False}
+_BW_MIN_SAMPLES = 3       # campioni minimi prima di decidere
+_BW_MIN_MEDIA = 8.0       # secondi di flusso rappresentati dai campioni
+_BW_TOLERANCE = 1.05      # oltre il 5% di deficit la finestra si svuota
+_BW_MIN_BYTES = 100000    # scarta risposte d'errore o pagine HTML
+
+
+def _bandwidth_reset():
+    with _BW_LOCK:
+        _BW_SAMPLES.clear()
+        _BW['notified'] = False
+        _BW['logged'] = False
+
+
+def _segment_duration(url):
+    """Durata dichiarata del segmento, per confrontare byte e secondi."""
+    with _LIVE_LOCK:
+        for _seq, duration, segment_url in _LIVE['segments']:
+            if segment_url == url:
+                return duration
+    return 0.0
+
+
+def _bandwidth_notify(available, required):
+    message = ('%.1f Mbit/s disponibili, il flusso ne richiede %.1f'
+               % (available, required))
+    logger.warning('timstreams: banda insufficiente, ' + message)
+    try:
+        from platformcode import platformtools
+        platformtools.dialog_notification(
+            'Connessione insufficiente', message, icon=1, time=8000,
+            sound=False)
+    except Exception:
+        pass
+
+
+def _bandwidth_sample(url, size, elapsed):
+    """Registra un download reale e avvisa se la linea non regge il live."""
+    if size < _BW_MIN_BYTES or elapsed <= 0:
+        return
+    duration = _segment_duration(url)
+    if duration <= 0:
+        return
+
+    with _BW_LOCK:
+        if _BW['notified']:
+            return
+        _BW_SAMPLES.append((size, elapsed, duration))
+        if len(_BW_SAMPLES) < _BW_MIN_SAMPLES:
+            return
+        total_bytes = sum(item[0] for item in _BW_SAMPLES)
+        total_seconds = sum(item[1] for item in _BW_SAMPLES)
+        total_media = sum(item[2] for item in _BW_SAMPLES)
+        if total_seconds <= 0 or total_media < _BW_MIN_MEDIA:
+            return
+        available = total_bytes / total_seconds
+        required = total_bytes / total_media
+        if required <= available * _BW_TOLERANCE:
+            if not _BW['logged']:
+                _BW['logged'] = True
+                logger.debug(
+                    'timstreams: banda ok, %.1f Mbit/s disponibili contro '
+                    '%.1f Mbit/s richiesti'
+                    % (available * 8 / 1e6, required * 8 / 1e6))
+            return
+        _BW['notified'] = True
+
+    _bandwidth_notify(available * 8 / 1e6, required * 8 / 1e6)
+
+
 def _download_raw_segment(url):
     # Connessione breve e lettura generosa: la lettura è per singolo chunk,
     # quindi una linea lenta ma stabile non viene interrotta, mentre un CDN
     # bloccato non tiene in attesa il player per 50 secondi (25 + retry).
     # In caso di errore il player (o il prossimo aggiornamento) riprova.
+    started = time.time()
     response = _http_get(url, timeout=(5, 20), retries=0)
     response.raise_for_status()
-    return response.content
+    data = response.content
+    _bandwidth_sample(url, len(data), time.time() - started)
+    return data
 
 
 # Cache e precaricamento sono in core/hlsproxy.py: qui restano solo il
@@ -1857,6 +1942,9 @@ _proxy = hlsproxy.Proxy('timstreams', _LiveBackend())
 
 def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
     global _LIVE_URLS
+
+    # Ogni riproduzione è una sessione: il diagnostico di banda riparte da zero.
+    _bandwidth_reset()
 
     with _PROXY_LOCK:
         _PROXY['media_url'] = media_url
