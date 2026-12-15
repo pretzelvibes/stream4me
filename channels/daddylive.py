@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
-from core import support
+from core import liveevents, support
 from platformcode import logger, platformtools
 
 try:
@@ -437,9 +437,9 @@ def _clean_label(value):
 
 
 def _event_title(value):
-    """Titolo dell'evento senza emoji e senza spazi prima dei due punti."""
+    """Titolo dell'evento senza emoji e con la categoria in italiano."""
     value = re.sub(r'\s+:\s*', ': ', _clean_label(value))
-    return value.strip(' -:')
+    return liveevents.translate_title(value.strip(' -:'))
 
 
 def _is_italian(title, attr_title=''):
@@ -578,8 +578,9 @@ def _parse_schedule(html):
             continue
         if match.group('category') is not None:
             category = _clean_label(match.group('category'))
-            if category and category not in sports:
-                sports.append(category)
+            label = liveevents.sport_label(category)
+            if label and label not in sports:
+                sports.append(label)
             continue
 
         block = match.group('event') or ''
@@ -626,6 +627,7 @@ def _parse_schedule(html):
         events.append({
             'day': day,
             'category': category,
+            'sport': liveevents.sport_label(category),
             'time': start,
             'title': title,
             'channels': channels
@@ -718,11 +720,12 @@ def _event_item(item, event):
             names.append(name)
     lines = ['[B]%s[/B]' % start]
     if local is not None:
-        lines.append(local.strftime('%A %d %b %Y'))
+        lines.append(liveevents.format_date(local))
     elif event.get('day'):
-        lines.append(event['day'])
-    if event.get('category'):
-        lines.append('Sport: %s' % event['category'])
+        lines.append(liveevents.translate_date(event['day']))
+    sport = event.get('sport') or event.get('category')
+    if sport:
+        lines.append('Sport: %s' % sport)
     if names:
         lines.append('Canali: %s' % ', '.join(names))
 
@@ -734,7 +737,7 @@ def _event_item(item, event):
         event_title=event.get('title') or '',
         event_time=start,
         event_time_uk=site_start,
-        sport=event.get('category') or '',
+        sport=sport or '',
         day=event.get('day') or '',
         action='event',
         kind='event'
@@ -835,8 +838,9 @@ def search(item, text):
                     % exc)
         all_events = []
     for event in all_events:
-        haystack = ('%s %s' % (event.get('title', ''),
-                               event.get('category', ''))).lower()
+        haystack = ('%s %s %s' % (event.get('title', ''),
+                                  event.get('category', ''),
+                                  event.get('sport', ''))).lower()
         if all(word in haystack for word in words):
             itemlist.append(_event_item(item, event))
 
@@ -897,7 +901,7 @@ def events(item):
 
     now = _uk_now()
     selected = [event for event in all_events
-                if (not sport or event.get('category') == sport)
+                if (not sport or event.get('sport') == sport)
                 and _event_live(event, now)]
     if not selected:
         platformtools.dialog_ok('DaddyLive',
@@ -920,7 +924,7 @@ def sports(item):
     live_events = [event for event in all_events if _event_live(event, now)]
     counts = {}
     for event in live_events:
-        category = event.get('category') or ''
+        category = event.get('sport') or event.get('category') or ''
         counts[category] = counts.get(category, 0) + 1
 
     itemlist = [item.clone(

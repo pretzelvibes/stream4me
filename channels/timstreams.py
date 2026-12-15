@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 
 from urllib.parse import quote, urljoin, urlparse
-from core import httptools, hlsproxy, pngsegment, support
+from core import httptools, hlsproxy, liveevents, pngsegment, support
 from platformcode import logger
 
 try:
@@ -401,37 +401,11 @@ def format_time(value):
     return parsed.strftime('%d/%m %H:%M')
 
 
-# Nomi dei generi tradotti in italiano; se un genere non è in elenco resta
-# il nome originale restituito dalla API.
-_GENRE_LABELS = {
-    'soccer': 'Calcio',
-    'motorsport': 'Motori',
-    'fighting': 'Arti marziali',
-    'professional wrestling': 'Wrestling',
-    'basketball': 'Basket',
-    'american football': 'Football americano',
-    'baseball': 'Baseball',
-    'tennis': 'Tennis',
-    'hockey': 'Hockey',
-    'darts': 'Freccette',
-    'cricket': 'Cricket',
-    'cycling': 'Ciclismo',
-    'rugby': 'Rugby',
-    'live shows': 'Spettacoli dal vivo',
-    'others / uncategorized': 'Altro',
-    'tba': 'Da definire',
-    'sports': 'Sport',
-    'entertainment': 'Intrattenimento',
-    'cartoons': 'Cartoni animati',
-    'movies/cinema': 'Film / Cinema',
-    'news/politics': 'Notizie / Politica',
-}
-
-
+# Nomi dei generi tradotti in italiano con il dizionario condiviso dagli
+# altri canali con eventi live; se un genere non è in elenco resta il nome
+# originale restituito dalla API.
 def _genre_label(name):
-    if not name:
-        return ''
-    return _GENRE_LABELS.get(name.strip().lower(), name)
+    return liveevents.sport_label(name)
 
 
 def _genre_lookup(catalog=None):

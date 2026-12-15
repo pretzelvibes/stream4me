@@ -43,7 +43,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
-from core import httptools, pngsegment, support
+from core import httptools, liveevents, pngsegment, support
 from platformcode import logger
 
 try:
@@ -2269,7 +2269,7 @@ def _event_items(item, events, wanted, by_start=False):
         if event.get('league'):
             details.append(event['league'])
         if event.get('category'):
-            details.append(event['category'].title())
+            details.append(liveevents.sport_label(event['category']))
         time_text = _event_time_text(event)
         if time_text:
             details.append(time_text)
