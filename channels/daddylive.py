@@ -13,24 +13,21 @@
 # Ogni evento espone i canali che lo trasmettono come link /watch.php?id=<id>;
 # sono gli stessi id dei canali 24/7, quindi la risoluzione è identica.
 #
-# La risoluzione dei flussi usa, in ordine:
+# La risoluzione dei flussi passa da un solo provider:
 #
-#  1. TimStreams: il canale viene cercato per nome nel suo catalogo (API
-#     /api/channels) e risolto sulla pagina prodigyliquise.ddns.net; in
-#     alternativa si segue l'iframe del widget /plus/ di DaddyLive, che punta
-#     allo stesso provider. La riproduzione usa l'API pubblica di channels/
-#     timstreams.py e il proxy condiviso di core/hlsproxy.py (finestra live,
-#     ticket e segmenti PNG).
-#  2. xstream.st come ultimo tentativo: /watch/stream-<id>.php espone 5
-#     playlist candyshop senza il widget Turnstile di dembed (usato invece da
-#     /stream/, /hub/ e altre varianti). I segmenti candyshop sono normali
-#     MPEG-TS (a volte con estensione .js) e non richiedono Referer.
+#  - TimStreams: il canale viene cercato per nome nel suo catalogo (API
+#    /api/channels) e risolto sulla pagina prodigyliquise.ddns.net; in
+#    alternativa si segue l'iframe del widget /plus/ di DaddyLive, che punta
+#    allo stesso provider. La riproduzione usa l'API pubblica di channels/
+#    timstreams.py e il proxy condiviso di core/hlsproxy.py (finestra live,
+#    ticket e segmenti PNG).
 #
-# Per xstream il proxy locale (core/hlsproxy.py) serve playlist e segmenti:
-# candyshop rifiuta con 403 qualunque richiesta che contenga un header
-# Referer, e il player ne invia sempre uno.
+# Gli altri provider che compaiono nelle pagine (xstream/candyshop, i widget
+# Turnstile di dembed, le pagine "shopping") non restituiscono flussi
+# riproducibili: sono elencati in _UNSUPPORTED_HOSTS e vengono scartati prima
+# di ogni tentativo, così il canale non perde tempo dietro a un fallback che
+# non può funzionare.
 
-import json
 import re
 import threading
 import time
@@ -40,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
-from core import hlsproxy, support
+from core import support
 from platformcode import logger, platformtools
 
 try:
@@ -59,8 +56,6 @@ if requests is not None:
 host = support.config.get_channel_url().rstrip('/')
 LIST_URL = host + '/24-7-channels.php'
 SCHEDULE_URL = host + '/index.php'
-PLAYER_URL = host + '/watch/stream-%s.php'
-XSTREAM_URL = 'https://xstream.st/dady.php?stream=DADY%s'
 
 # Domini che non portano a un flusso riproducibile da questo canale. Le
 # playlist di xstream/candyshop vengono firmate ma rispondono 403 al player,
@@ -111,13 +106,22 @@ _PLUS_URL = host + '/plus/stream-%s.php'
 # caso non lo usiamo, per non rischiare di riprodurre il canale sbagliato.
 _TIMS_TTL = 3 * 3600
 _TIMS_LOCK = threading.Lock()
-_TIMS_CACHE = {'time': 0.0, 'by_name': {}}
+_TIMS_CACHE = {'time': 0.0, 'by_name': {}, 'by_title': {}}
 
 _NAME_NOISE_RE = re.compile(
     r'\b(?:usa|uk|us|italia|italy|de|germany|france|fr|pl|poland|portugal|'
     r'pt|spain|es|mena|hd|fhd|uhd|4k|live|ca|canada)\b',
     re.I)
 _NAME_PLUS_RE = re.compile(r'(\bplus\b\s*)+', re.I)
+
+# Alias fra il nome usato da DaddyLive e quello esatto del catalogo
+# TimStreams, per i casi in cui i due siti non hanno parole in comune:
+# "DAZN IT" è il canale italiano, che il catalogo chiama "DAZN 1 Italia".
+# La chiave tollerante "dazn 1" non basta perché è condivisa dai DAZN di
+# Italia, Spagna, Germania, Portogallo e USA e viene scartata come ambigua.
+_NAME_ALIASES = {
+    'dazn it': 'dazn 1 italia',
+}
 _RANDOM_SLUG_RE = re.compile(r'^[a-z0-9]{6,10}-\d+$', re.I)
 BROWSER_UA = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -313,7 +317,8 @@ def _event_local(event):
 
 
 # Eventi in evidenza (slider della home): puntano a /stream/stream-<id>.php,
-# ossia la variante PPV. Anche questi id rispondono su xstream come DADY<id>.
+# ossia la variante PPV. Sono gli stessi id dei canali, quindi la risoluzione
+# passa dal catalogo TimStreams come per gli altri eventi.
 _FEATURED_RE = re.compile(
     r'<a class="upcoming-card" href="/stream/stream-(\d+)\.php"[^>]*>'
     r'(.*?)</a>', re.S | re.I)
@@ -975,29 +980,8 @@ def event(item):
 
 
 # ============================================================
-# Risoluzione stream: xstream.st -> playlist candyshop
+# Risoluzione stream: catalogo TimStreams
 # ============================================================
-
-def _parse_stream_urls(text):
-    match = re.search(r'const\s+streamUrls\s*=\s*\[(.*?)\];', text, re.S)
-    if not match:
-        return []
-
-    block = match.group(1)
-    urls = []
-    try:
-        values = json.loads('[' + block + ']')
-    except Exception:
-        values = []
-    for value in values:
-        if isinstance(value, str) and value.startswith('http'):
-            urls.append(value)
-
-    if not urls:
-        for value in re.findall(r'"(https?://[^"]+)"', block):
-            urls.append(value.replace('\\u0026', '&').replace('\\/', '/'))
-
-    return urls
 
 
 def _normalize_channel_name(value):
@@ -1009,6 +993,24 @@ def _normalize_channel_name(value):
     value = _NAME_NOISE_RE.sub(' ', value)
     value = re.sub(r'[^a-z0-9]+', ' ', value)
     value = _NAME_PLUS_RE.sub('plus ', value)
+    return re.sub(r'\s+', ' ', value).strip()
+
+
+def _catalog_title_key(value):
+    """Chiave stretta del nome di catalogo: conserva il paese.
+
+    _normalize_channel_name toglie il paese ("DAZN 1 Italia" -> "dazn 1") per
+    tollerare le differenze fra i due siti, ma così i canali omonimi di paesi
+    diversi finiscono sulla stessa chiave e vengono scartati come ambigui.
+    Questa variante serve ai nomi completi (es. "dazn 1 italia"), che sono
+    univoci e quindi sicuri.
+    """
+    value = (value or '').lower()
+    value = unicodedata.normalize('NFKD', value)
+    value = ''.join(char for char in value if not unicodedata.combining(char))
+    value = re.sub(r'\([^)]*\)', ' ', value)
+    value = value.replace('+', ' plus ')
+    value = re.sub(r'[^a-z0-9]+', ' ', value)
     return re.sub(r'\s+', ' ', value).strip()
 
 
@@ -1048,7 +1050,9 @@ def _tims_catalog(force=False):
             return {}
 
         by_name = {}
+        by_title = {}
         counts = {}
+        title_counts = {}
         for channel in data.get('channels') or []:
             name = channel.get('name') or ''
             urls = [stream.get('url')
@@ -1062,12 +1066,20 @@ def _tims_catalog(force=False):
             counts[key] = counts.get(key, 0) + 1
             by_name.setdefault(key, urls)
 
+            title_key = _catalog_title_key(name)
+            if title_key:
+                title_counts[title_key] = title_counts.get(title_key, 0) + 1
+                by_title.setdefault(title_key, urls)
+
         # Nomi ambigui (es. "DAZN 1" per più paesi): non li usiamo.
         for key in [key for key, count in counts.items() if count > 1]:
             by_name.pop(key, None)
+        for key in [key for key, count in title_counts.items() if count > 1]:
+            by_title.pop(key, None)
 
         _TIMS_CACHE['time'] = now
         _TIMS_CACHE['by_name'] = by_name
+        _TIMS_CACHE['by_title'] = by_title
         logger.info('daddylive: %d canali TimStreams indicizzati' % len(by_name))
         return by_name
 
@@ -1076,7 +1088,26 @@ def _tims_urls_for_name(name):
     key = _normalize_channel_name(name)
     if not key:
         return []
-    return list(_tims_catalog().get(key) or [])
+
+    catalog = _tims_catalog()
+    by_title = _TIMS_CACHE['by_title']
+
+    # 1. Alias espliciti: il nome di DaddyLive non ha nulla in comune con
+    #    quello del catalogo, quindi va indicato a mano.
+    alias = _NAME_ALIASES.get(_catalog_title_key(name)) or _NAME_ALIASES.get(key)
+    if alias:
+        urls = by_title.get(alias)
+        if urls:
+            return list(urls)
+
+    # 2. Nome completo di catalogo ("dazn 1 spain"): univoco, quindi sicuro
+    #    anche quando la chiave senza paese sarebbe ambigua.
+    urls = by_title.get(_catalog_title_key(name))
+    if urls:
+        return list(urls)
+
+    # 3. Chiave tollerante, per le differenze di scrittura fra i due siti.
+    return list(catalog.get(key) or [])
 
 
 def _plus_player_url(channel_id, timeout=(5, 12)):
@@ -1140,180 +1171,6 @@ def _plus_supported(channel_id):
     return supported
 
 
-def _xstream_urls(channel_id):
-    """Playlist candyshop esposte da xstream.st per il canale indicato.
-
-    La pagina del player che usa ancora xstream.st è /watch/stream-<id>.php:
-    /stream/ e /hub/ sono passati al widget Turnstile di dembed. xstream non
-    controlla il Referer, ma lo inviamo comunque corretto e come ultimo
-    tentativo ripetiamo senza header.
-    """
-    url = XSTREAM_URL % str(channel_id)
-    if _host_in(url):
-        raise IOError('provider non supportato (%s)'
-                      % urlparse(url).netloc)
-    referers = (
-        PLAYER_URL % str(channel_id),
-        '',
-    )
-
-    last_error = None
-    for referer in referers:
-        headers = {'Referer': referer} if referer else {}
-        try:
-            response = _http_get(url, headers=headers, timeout=(6, 15),
-                                 retries=0)
-            response.raise_for_status()
-            urls = _parse_stream_urls(response.text)
-            if urls:
-                return urls
-            last_error = IOError('streamUrls non trovato')
-        except Exception as exc:
-            last_error = exc
-
-    raise last_error or IOError('streamUrls non trovato')
-
-
-def _fetch_playlist(url, timeout=(5, 12), referer=''):
-    headers = {'Referer': referer} if referer else None
-    response = _http_get(url, headers=headers, timeout=timeout, retries=0)
-    if response.status_code in (403, 404, 410):
-        raise IOError('playlist HTTP %s' % response.status_code)
-    response.raise_for_status()
-
-    text = response.text or ''
-    if '#EXTM3U' not in text[:1000]:
-        raise IOError('playlist non valida')
-    return text, (response.url or url)
-
-
-def _resolve_channel(channel_id):
-    """Playlist candyshop di xstream.st, usata come ultimo fallback."""
-    try:
-        urls = _xstream_urls(channel_id)
-    except Exception as exc:
-        raise IOError('xstream non disponibile (%s)' % exc)
-
-    deadline = time.time() + 18.0
-    last_error = None
-    for url in urls:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        try:
-            text, used_url = _fetch_playlist(url)
-            return used_url, text, url, ''
-        except Exception as exc:
-            last_error = exc
-            domain = urlparse(url).netloc
-            logger.info('daddylive: host %s non disponibile (%s)'
-                        % (domain, exc))
-
-    raise IOError('nessun host disponibile (%s)' % last_error)
-
-
-def _get_segment(url):
-    """Scarica un segmento dal CDN senza inoltrare il Referer del player.
-
-    I segmenti candyshop sono MPEG-TS normali (a volte con estensione .js):
-    non vanno decodificati, si restituiscono al player così come sono.
-    """
-    response = _http_get(url, timeout=(5, 20), retries=1)
-    if response.status_code in (403, 404, 410):
-        raise IOError('segmento HTTP %s' % response.status_code)
-    response.raise_for_status()
-    return response.content
-
-
-# ============================================================
-# Proxy HTTP locale (playlist e segmenti)
-# ============================================================
-
-_PROXY = {
-    'channel_id': '',
-    'media_url': '',
-    'text': '',
-    'base_url': '',
-    'referer': '',
-    'fetched_at': 0.0,
-    'refresh_lock': threading.RLock()
-}
-
-
-def _live_playlist():
-    """Playlist corrente, con rinnovo trasparente del token."""
-    with _PROXY['refresh_lock']:
-        now = time.time()
-        if _PROXY['text'] and now - _PROXY['fetched_at'] < 2.0:
-            return _PROXY['text'], _PROXY['base_url']
-
-        media_url = _PROXY['media_url']
-        try:
-            text, base_url = _fetch_playlist(
-                media_url, timeout=(5, 10), referer=_PROXY['referer'])
-        except Exception as exc:
-            logger.info('daddylive: playlist scaduta, rinnovo (%s)' % exc)
-            channel_id = _PROXY['channel_id']
-            if not channel_id:
-                raise
-            media_url, text, _source, referer = _resolve_channel(channel_id)
-            base_url = media_url
-            _PROXY['media_url'] = media_url
-            _PROXY['referer'] = referer
-            logger.info('daddylive: URL stream aggiornato')
-
-        _PROXY['text'] = text
-        _PROXY['base_url'] = base_url
-        _PROXY['fetched_at'] = time.time()
-        return text, base_url
-
-
-class _XstreamBackend(object):
-    """Backend del proxy condiviso per le playlist candyshop di xstream."""
-
-    name = 'daddylive'
-
-    def playlist(self, upstream):
-        if not upstream:
-            return _live_playlist()
-        try:
-            return _fetch_playlist(upstream, referer=_PROXY['referer'])
-        except Exception:
-            # Il token del variant è scaduto: si riparte dalla playlist
-            # principale, che viene risolta di nuovo.
-            return _live_playlist()
-
-    def segment(self, url):
-        # I segmenti candyshop hanno estensione .js ma sono MPEG-TS: il proxy
-        # condiviso li serve già come video/mp2t.
-        return _get_segment(url)
-
-    def resource(self, url):
-        referer = _PROXY.get('referer') or ''
-        headers = {'Referer': referer} if referer else None
-        response = _http_get(url, headers=headers, timeout=(5, 15),
-                             retries=0)
-        response.raise_for_status()
-        content_type = str(response.headers.get('Content-Type')
-                           or 'application/octet-stream')
-        return response.content, content_type
-
-
-_proxy = hlsproxy.Proxy('daddylive', _XstreamBackend())
-
-
-def _start_proxy(channel_id, media_url, text, referer=''):
-    with _PROXY['refresh_lock']:
-        _PROXY['channel_id'] = str(channel_id)
-        _PROXY['media_url'] = media_url
-        _PROXY['text'] = text or ''
-        _PROXY['base_url'] = media_url
-        _PROXY['referer'] = referer or ''
-        _PROXY['fetched_at'] = time.time()
-
-    return _proxy.start()
-
-
 # ============================================================
 # Play
 # ============================================================
@@ -1372,31 +1229,16 @@ def findvideos(item):
             logger.info('daddylive: TimStreams non ha risolto il canale %s '
                         '(%s)' % (channel_id, exc))
 
-    try:
-        media_url, text, _source, referer = _resolve_channel(channel_id)
-    except Exception as exc:
-        logger.error('daddylive: canale %s non disponibile (%s)'
-                     % (channel_id, exc))
-        platformtools.dialog_ok('DaddyLive',
-                                'Canale non disponibile in questo momento.')
-        return []
-
-    port, sid = _start_proxy(channel_id, media_url, text, referer)
-    local_url = 'http://127.0.0.1:%d/p/%s/playlist.m3u8' % (port, sid)
-    logger.info('daddylive: riproduzione canale %s da %s'
-                % (channel_id, local_url))
-
-    play_item = item.clone(
-        server='directo',
-        url=local_url,
-        manifest='hls',
-        action='play',
-        referer=PLAYER_URL % str(channel_id),
-        title=item.title,
-        live=True
-    )
-
-    return support.server(
-        play_item, itemlist=[play_item],
-        Download=False, Videolibrary=False, CheckLinks=False
-    )
+    if not candidates:
+        logger.error('daddylive: canale %s non disponibile, TimStreams non ha '
+                     'una sorgente per questo canale' % channel_id)
+    elif len(candidates) == 1:
+        logger.error('daddylive: canale %s non disponibile, la sorgente '
+                     'TimStreams non ha risposto' % channel_id)
+    else:
+        logger.error('daddylive: canale %s non disponibile, nessuna delle %d '
+                     'sorgenti TimStreams ha risposto'
+                     % (channel_id, len(candidates)))
+    platformtools.dialog_ok('DaddyLive',
+                            'Canale non disponibile in questo momento.')
+    return []
