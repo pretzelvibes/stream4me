@@ -8,7 +8,7 @@ import calendar
 import re
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 
 from urllib.parse import quote, urljoin, urlparse
@@ -327,8 +327,9 @@ def _api(path, force=False):
     return {}
 
 
-def get_catalog(force=False):
-    data = _api('/live-upcoming', force=force)
+def _catalog_from_data(data):
+    if not isinstance(data, dict):
+        data = {}
     events = data.get('events') or []
     genres = data.get('genres') or []
     if not isinstance(events, list):
@@ -336,6 +337,10 @@ def get_catalog(force=False):
     if not isinstance(genres, list):
         genres = []
     return {'events': events, 'genres': genres}
+
+
+def get_catalog(force=False):
+    return _catalog_from_data(_api('/live-upcoming', force=force))
 
 
 # ============================================================
@@ -418,6 +423,27 @@ def format_time(value):
     except Exception:
         pass
     return parsed.strftime('%d/%m %H:%M')
+
+
+def _utc_now():
+    """Ora corrente in UTC naive, nello stesso formato di parse_time()."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _event_is_live(event, now=None):
+    """True se l'evento e' gia' iniziato, come il badge LIVE del sito.
+
+    L'API restituisce anche gli eventi in programma della giornata e il sito
+    marca come live tutti quelli con orario di inizio non successivo ad adesso.
+    """
+    event_time = parse_time((event or {}).get('time'))
+    if event_time == datetime.max:
+        return False
+    if now is None:
+        now = _utc_now()
+    elif now.tzinfo is not None:
+        now = now.astimezone(timezone.utc).replace(tzinfo=None)
+    return event_time <= now
 
 
 # Nomi dei generi tradotti in italiano con il dizionario condiviso dagli
@@ -522,6 +548,7 @@ def _replay_item(item, replay):
 @support.menu
 def mainlist(item):
     top = [
+        ('Aggiorna lista live', ['', 'refresh_live']),
         ('Eventi in evidenza', ['', 'featured_events']),
         ('Tutti gli eventi', ['', 'all_events']),
         ('Eventi per sport', ['', 'genres']),
@@ -543,16 +570,48 @@ def all_events(item):
     return [_event_item(item, event, lookup) for event in eventlist]
 
 
-def featured_events(item):
-    logger.debug()
-    catalog = get_catalog()
+def _notify_refresh_error():
+    try:
+        from platformcode import platformtools
+        platformtools.dialog_notification(
+            'TimStreams', 'Impossibile aggiornare la lista live',
+            icon=1, time=5000, sound=False)
+    except Exception:
+        pass
+
+
+def _live_event_items(item, catalog):
     lookup = _genre_lookup(catalog)
+    now = _utc_now()
+    # Gli eventi live sono quelli gia' iniziati, come la sezione Live Events
+    # del sito: il flag `featured` della API indica solo gli eventi fissati in
+    # home e ne taglia fuori la maggior parte.
     eventlist = [
         event for event in catalog['events']
-        if event.get('featured') is True and _source_supported(event)
+        if _event_is_live(event, now) and _source_supported(event)
     ]
     eventlist.sort(key=lambda event: parse_time(event.get('time')))
     return [_event_item(item, event, lookup) for event in eventlist]
+
+
+def featured_events(item):
+    logger.debug()
+    return _live_event_items(item, get_catalog())
+
+
+def refresh_live(item):
+    logger.debug()
+    logger.info('timstreams: aggiornamento manuale lista live')
+    data = _api('/live-upcoming', force=True)
+    if not data:
+        cached = _CACHE.get('/live-upcoming')
+        if cached and isinstance(cached[1], dict):
+            logger.warning('timstreams: aggiornamento lista live fallito, uso cache')
+            data = cached[1]
+        else:
+            logger.error('timstreams: aggiornamento lista live fallito')
+            _notify_refresh_error()
+    return _live_event_items(item, _catalog_from_data(data))
 
 
 def genres(item):
