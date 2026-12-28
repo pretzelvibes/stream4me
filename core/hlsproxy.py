@@ -42,11 +42,14 @@ _BACKENDS_LOCK = threading.Lock()
 _BACKENDS_MAX = 8
 
 
-def rewrite_playlist(text, base_url, prefix):
+def rewrite_playlist(text, base_url, prefix, audio=False):
     """Riscrive una playlist HLS perché passi dal proxy locale.
 
     Gli URI nelle direttive (chiavi, mappe, media) restano distinti dai
     segmenti: i primi vengono serviti come "resource", i secondi decodificati.
+    Con audio=True i segmenti sono sempre indicati come .aac: è l'estensione
+    che fa scegliere a inputstream.adaptive il reader ADTS per una rendition
+    audio separata.
     """
     text = re.sub(r'RESOLUTION=\d+(?!x),', '', text)
     is_master = ('#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text
@@ -78,7 +81,14 @@ def rewrite_playlist(text, base_url, prefix):
             output.append(re.sub(r'(URI=")([^"]+)(")', replace_uri, stripped))
         else:
             absolute = urljoin(base_url, stripped)
-            endpoint = 'variant.m3u8' if is_master else 'segment.ts'
+            if is_master:
+                endpoint = 'variant.m3u8'
+            elif audio or absolute.split('?')[0].lower().endswith('.aac'):
+                # Rendition audio separata (ADTS): il player sceglie il
+                # reader ADTS solo se l'estensione dell'URL è .aac.
+                endpoint = 'segment.aac'
+            else:
+                endpoint = 'segment.ts'
             output.append(
                 prefix + endpoint + '?u='
                 + quote(absolute.encode('utf-8'), safe='')
@@ -276,20 +286,40 @@ class _ProxyHandler(http_server.BaseHTTPRequestHandler):
         params = parse_qs(parsed.query)
         upstream = params.get('u', [''])[0]
 
-        if not upstream and route != 'playlist.m3u8':
+        if not upstream and route not in ('playlist.m3u8', 'video.m3u8',
+                                          'audio.m3u8'):
             self.send_error(404)
             return
 
         try:
             if route in ('playlist.m3u8', 'variant.m3u8'):
                 text, used_url = backend.playlist(upstream)
-                data = rewrite_playlist(text, used_url, prefix)
+                if used_url:
+                    data = rewrite_playlist(text, used_url, prefix)
+                else:
+                    # Master locale già composta dal canale (URL relativi).
+                    data = text
                 data = data.encode('utf-8')
                 content_type = 'application/vnd.apple.mpegurl'
 
-            elif route == 'segment.ts':
-                data = backend.segment(upstream)
-                content_type = 'video/mp2t'
+            elif route in ('video.m3u8', 'audio.m3u8'):
+                if not hasattr(backend, 'stream_playlist'):
+                    self.send_error(404)
+                    return
+                kind = route.split('.')[0]
+                text, used_url = backend.stream_playlist(kind)
+                data = rewrite_playlist(text, used_url, prefix,
+                                        audio=(kind == 'audio'))
+                data = data.encode('utf-8')
+                content_type = 'application/vnd.apple.mpegurl'
+
+            elif route in ('segment.ts', 'segment.aac'):
+                if route.endswith('.aac') and hasattr(backend,
+                                                      'audio_segment'):
+                    data = backend.audio_segment(upstream)
+                else:
+                    data = backend.segment(upstream)
+                content_type = 'audio/aac' if route.endswith('.aac') else 'video/mp2t'
 
             elif route == 'resource':
                 data, content_type = backend.resource(upstream)
@@ -301,7 +331,7 @@ class _ProxyHandler(http_server.BaseHTTPRequestHandler):
         except Exception as exc:
             # Un segmento che esce dalla finestra live è normale: non è un
             # guasto del canale, quindi non lo segnaliamo come errore.
-            if route == 'segment.ts':
+            if route.startswith('segment'):
                 logger.info('%s proxy %s: %s' % (backend.name, route, exc))
             else:
                 logger.error('%s proxy %s: %s' % (backend.name, route, exc))

@@ -839,6 +839,112 @@ def _extract_media_playlist(url, referer):
     return url, text
 
 
+def _tag_attributes(tag):
+    """Attributi KEY=VALUE di un tag HLS (es. #EXT-X-STREAM-INF:...)."""
+    body = tag.split(':', 1)[1] if ':' in tag else ''
+    attributes = {}
+    for match in re.finditer(r'([A-Z0-9-]+)=("([^"]*)"|[^,]*)', body):
+        value = match.group(3)
+        if value is None:
+            value = match.group(2).strip().strip('"')
+        attributes[match.group(1)] = value
+    return attributes
+
+
+def _parse_master_playlist(text, base_url):
+    """Prima variante video ed eventuale rendition audio separata del master.
+
+    Restituisce (riga_stream_inf, url_variante, riga_media_audio, url_audio).
+    L'audio separato esiste solo se il master dichiara #EXT-X-MEDIA TYPE=AUDIO
+    con URI: in quel caso il TS della variante non contiene tracce audio e
+    inputstream.adaptive va informato con un master, altrimenti presume
+    l'audio incluso nel TS e il reader va subito in EOF.
+    """
+    lines = [line.strip() for line in (text or '').splitlines()]
+    variant_line = ''
+    variant_url = ''
+    variant_attrs = {}
+    for index, line in enumerate(lines):
+        if not line.startswith('#EXT-X-STREAM-INF'):
+            continue
+        for candidate in lines[index + 1:]:
+            if not candidate:
+                continue
+            if candidate.startswith('#'):
+                break
+            variant_line = line
+            variant_url = urljoin(base_url, candidate)
+            variant_attrs = _tag_attributes(line)
+            break
+        if variant_url:
+            break
+
+    audio_candidates = []
+    for line in lines:
+        if not line.startswith('#EXT-X-MEDIA:'):
+            continue
+        attrs = _tag_attributes(line)
+        if attrs.get('TYPE') != 'AUDIO' or not attrs.get('URI'):
+            continue
+        audio_candidates.append((line, attrs))
+
+    group = variant_attrs.get('AUDIO', '')
+    if group:
+        matching = [item for item in audio_candidates
+                    if item[1].get('GROUP-ID') == group]
+        if matching:
+            audio_candidates = matching
+
+    audio_line = ''
+    audio_url = ''
+    if audio_candidates:
+        chosen = next((item for item in audio_candidates
+                       if item[1].get('DEFAULT') == 'YES'),
+                      audio_candidates[0])
+        audio_line = chosen[0]
+        audio_url = urljoin(base_url, chosen[1]['URI'])
+
+    return variant_line, variant_url, audio_line, audio_url
+
+
+def _extract_streams(url, referer):
+    """Come _extract_media_playlist, ma conserva il master e l'audio separato.
+
+    Restituisce (url_playlist_video, testo_video, master_info, url_audio).
+    Scarica il master una sola volta e segue la prima variante video; se il
+    master dichiara una rendition audio con URI, ne conserva tag e URL.
+    """
+    def fetch(target):
+        response = _http_get(target, referer=referer, timeout=(5, 15))
+        response.raise_for_status()
+        text = response.text
+        if not _is_playlist(text):
+            raise IOError('risposta non HLS (%d byte)' % len(text or ''))
+        return response.url or target, text
+
+    media_url, text = fetch(url)
+    master_info = {'variant_line': '', 'audio_line': ''}
+    audio_url = ''
+
+    for _ in range(3):
+        if '#EXT-X-STREAM-INF' not in text and '#EXT-X-MEDIA:' not in text:
+            break
+        variant_line, variant_url, audio_line, found_audio = (
+            _parse_master_playlist(text, media_url)
+        )
+        if not variant_url:
+            break
+        if variant_line and audio_line and found_audio:
+            master_info = {
+                'variant_line': variant_line,
+                'audio_line': audio_line,
+            }
+            audio_url = found_audio
+        media_url, text = fetch(variant_url)
+
+    return media_url, text, master_info, audio_url
+
+
 # ============================================================
 # Nuovo player: meta "tk" + ticket /p/<token>
 # ============================================================
@@ -1065,16 +1171,19 @@ def _ticket_from_token(token, base, stream_page):
     return ticket, master_url
 
 
-def _resolve_stream(stream_url):
+def _resolve_stream_full(stream_url):
     """
     Apre la pagina del player, recupera il ticket e lo decodifica.
-    Restituisce (url_playlist_media, url_pagina_stream, url_ticket).
+    Restituisce un dict con playlist video, master e audio separato (se c'è).
     """
     response = _http_get(stream_url, headers={'Referer': host + '/'},
                          timeout=(5, 15))
     response.raise_for_status()
     html = response.text
     stream_page = response.url
+
+    ticket = ''
+    master_url = ''
 
     # Nuovo player: il token sta nel meta "tk" e il ticket si chiede a parte.
     token = _meta_content(html, 'tk')
@@ -1102,28 +1211,56 @@ def _resolve_stream(stream_url):
                     result = None
         if result is not None:
             ticket, master_url = result
-            media_url, _ = _extract_media_playlist(master_url, stream_page)
-            return media_url, stream_page, ticket
 
-    # Vecchio player: script offuscato che contiene direttamente ticketUrl.
-    player_js = _decode_player_js(html)
-    ticket_match = re.search(
-        r'"ticketUrl"\s*:\s*"([^"]+)"', player_js or html
+    if not master_url:
+        # Vecchio player: script offuscato che contiene direttamente ticketUrl.
+        player_js = _decode_player_js(html)
+        ticket_match = re.search(
+            r'"ticketUrl"\s*:\s*"([^"]+)"', player_js or html
+        )
+        if not ticket_match:
+            raise ValueError('token del player non trovato')
+
+        ticket = urljoin(stream_page,
+                         ticket_match.group(1).replace('\\/', '/'))
+        ticket_response = _http_get(ticket, headers={'Referer': stream_page},
+                                    timeout=(5, 15))
+        ticket_response.raise_for_status()
+
+        master_url = _unpack_ticket(ticket_response.content, ticket)
+        if not master_url.startswith('http'):
+            raise ValueError('ticket non valido')
+
+    media_url, video_text, master_info, audio_url = _extract_streams(
+        master_url, stream_page
     )
-    if not ticket_match:
-        raise ValueError('token del player non trovato')
+    return {
+        'media_url': media_url,
+        'video_text': video_text,
+        'video_base': media_url,
+        'stream_page': stream_page,
+        'ticket_url': ticket,
+        'master_info': master_info,
+        'audio_url': audio_url,
+    }
 
-    ticket = urljoin(stream_page, ticket_match.group(1).replace('\\/', '/'))
-    ticket_response = _http_get(ticket, headers={'Referer': stream_page},
-                                timeout=(5, 15))
-    ticket_response.raise_for_status()
 
-    master_url = _unpack_ticket(ticket_response.content, ticket)
-    if not master_url.startswith('http'):
-        raise ValueError('ticket non valido')
+_RESOLVE_TLS = threading.local()
 
-    media_url, _ = _extract_media_playlist(master_url, stream_page)
-    return media_url, stream_page, ticket
+
+def _resolve_stream(stream_url):
+    """
+    Apre la pagina del player, recupera il ticket e lo decodifica.
+    Restituisce (url_playlist_media, url_pagina_stream, url_ticket).
+    """
+    resolved = _resolve_stream_full(stream_url)
+    _RESOLVE_TLS.last = resolved
+    if not getattr(_RESOLVE_TLS, 'defer', False):
+        with _PROXY_LOCK:
+            _PROXY['master_info'] = resolved['master_info']
+            _PROXY['audio_url'] = resolved['audio_url']
+    return (resolved['media_url'], resolved['stream_page'],
+            resolved['ticket_url'])
 
 
 # ============================================================
@@ -1152,7 +1289,9 @@ _LIVE_URLS = set()
 _PROXY = {
     'media_url': '',
     'stream_page': '',
-    'referer': host + '/'
+    'referer': host + '/',
+    'master_info': {},
+    'audio_url': ''
 }
 
 # Playlist live servita dalla cache locale.
@@ -1203,6 +1342,29 @@ _LIVE = {
 # è la via più rapida e non richiede di rieseguire il player JS.
 _TICKET_LOCK = threading.Lock()
 _TICKET = {'url': '', 'referer': ''}
+
+# Finestra della rendition audio separata (HLS #EXT-X-MEDIA TYPE=AUDIO).
+# Stessa struttura di _LIVE: il player ha due playlist figlie (video e audio)
+# quando il master separa l'audio dal TS video.
+_AUDIO_LOCK = threading.Lock()
+_AUDIO_URLS = set()
+_AUDIO = {
+    'text': '',
+    'base_url': '',
+    'sequence': -1,
+    'segments': [],
+    'emit_last': -1,
+    'target': 4.0,
+    'fetched_at': 0.0,
+    'last_try': 0.0,
+    'last_request': 0.0,
+    'failures': 0,
+    'busy': False,
+    'priming': False,
+    'primed': threading.Event(),
+    'generation': 0
+}
+_AUDIO_REFRESH_EVERY = 4.0  # la finestra audio avanza più lentamente
 
 _LIVE_TIMEOUT = (4, 8)     # (connect, read): niente attese di 25 secondi
 _TICKET_TIMEOUT = (10, 15)  # il ticket a volte impiega 2-4 s
@@ -1318,24 +1480,25 @@ def _build_playlist(source_text, segments):
     Le sequenze sono rinumerate in modo contiguo: quando il server salta da
     una finestra all'altra (anche di sette posizioni) non devono apparire
     buchi, altrimenti il player crede che manchino dei segmenti.
+
+    Del manifest sorgente si tengono solo le direttive valide per l'intera
+    playlist (versione e segmenti indipendenti). Gli eventi lunghi come
+    Floracing includono nell'header l'intera cronologia dell'evento:
+    #EXT-X-DISCONTINUITY, #EXT-X-DISCONTINUITY-SEQUENCE, #EXT-X-DATERANGE,
+    #EXT-X-START, #EXT-X-PLAYLIST-TYPE:EVENT. Copiando
+    #EXT-X-DISCONTINUITY prima della finestra locale, inputstream.adaptive
+    #crea un secondo periodo e lascia la rappresentazione originale senza
+    #segmenti né contenitore ("unhandled representation container type"),
+    #disabilitando il video. Le vecchie DATERANGE inoltre non corrispondono
+    #più ai segmenti pubblicati.
     """
     lines = ['#EXTM3U']
     for line in (source_text or '').splitlines():
         stripped = line.strip()
-        if not stripped or not stripped.startswith('#'):
-            continue
-        if stripped == '#EXTM3U' or stripped.startswith('#EXTINF'):
-            continue
-        if stripped.startswith('#EXT-X-MEDIA-SEQUENCE'):
-            continue
-        if stripped.startswith('#EXT-X-TARGETDURATION'):
-            continue
-        if stripped.startswith('#EXT-X-ENDLIST'):
-            continue
-        if stripped.startswith('#EXT-X-PROGRAM-DATE-TIME'):
-            continue
-        if stripped not in lines:
-            lines.append(stripped)
+        if (stripped.startswith('#EXT-X-VERSION')
+                or stripped == '#EXT-X-INDEPENDENT-SEGMENTS'):
+            if stripped not in lines:
+                lines.append(stripped)
 
     longest = max([duration for _seq, duration, _url in segments] + [0.0])
     lines.append('#EXT-X-TARGETDURATION:%d' % max(1, int(longest + 0.999)))
@@ -1358,66 +1521,79 @@ def _live_stale_limit():
     return max(6.0, 2.0 * target)
 
 
-def _live_publish(text, base_url):
-    """Unisce la nuova finestra ai segmenti già noti e aggiorna la playlist.
+def _merge_window(state, text, base_url):
+    """Unisce la nuova finestra ai segmenti già noti di una playlist live.
 
     Il server consegna quattro segmenti per volta, che si sovrappongono alla
     finestra precedente: accumulandoli la playlist locale resta più lunga di
     una singola finestra, così il player ha sempre da dove ripartire.
+
+    Restituisce (cambiata, segmenti): cambiata è None se la finestra va
+    ignorata (vuota o più vecchia di quella già pubblicata). Lo stato deve
+    essere già protetto dal lock del chiamante.
+    """
+    entries = _playlist_entries(text, base_url)
+    if not entries:
+        return None, []
+
+    newest = entries[-1][0]
+    if state['sequence'] >= 0 and newest < state['sequence']:
+        # Una risoluzione in background può finire dopo che il ticket ha
+        # già consegnato una finestra più recente: non riavvolgiamo il
+        # player con una playlist vecchia. Un salto enorme invece è un
+        # riavvio della numerazione lato server e va accettato.
+        if state['sequence'] - newest < 1000:
+            return None, []
+
+    known = dict((seq, (duration, url))
+                 for seq, duration, url in state['segments'])
+    previous_newest = state['sequence']
+    for seq, duration, url in entries:
+        known[seq] = (duration, url)
+
+    # Quante posizioni nuove sono state aggiunte in coda: serve a
+    # rinumerare le sequenze senza buchi.
+    appended = len([seq for seq, _d, _u in entries if seq > previous_newest])
+    if previous_newest < 0:
+        emit_last = newest
+    else:
+        emit_last = state['emit_last'] + appended
+
+    target = _playlist_target(text) or state['target'] or 4.0
+    window = max(6, min(10, int(round(30.0 / target))))
+    ordered = sorted(known)[-window:]
+    segments = [(seq, known[seq][0], known[seq][1]) for seq in ordered]
+    first_emit = max(0, emit_last - len(segments) + 1)
+    emit_last = first_emit + len(segments) - 1
+    emitted = [
+        (first_emit + index, duration, url)
+        for index, (_seq, duration, url) in enumerate(segments)
+    ]
+
+    changed = newest != previous_newest
+    state['segments'] = segments
+    state['emit_last'] = emit_last
+    state['text'] = _build_playlist(text, emitted)
+    state['base_url'] = base_url
+    state['sequence'] = newest
+    if target > 0:
+        state['target'] = target
+    return changed, segments
+
+
+def _live_publish(text, base_url):
+    """Unisce la nuova finestra video e aggiorna la playlist locale.
 
     Restituisce True se la finestra è avanzata: serve all'updater per capire
     se una risoluzione completa ha prodotto qualcosa di nuovo.
     """
     global _LIVE_URLS
 
-    entries = _playlist_entries(text, base_url)
     now = time.time()
-    if not entries:
-        return False
-
     with _LIVE_LOCK:
-        newest = entries[-1][0]
-        if _LIVE['sequence'] >= 0 and newest < _LIVE['sequence']:
-            # Una risoluzione in background può finire dopo che il ticket ha
-            # già consegnato una finestra più recente: non riavvolgiamo il
-            # player con una playlist vecchia. Un salto enorme invece è un
-            # riavvio della numerazione lato server e va accettato.
-            if _LIVE['sequence'] - newest < 1000:
-                return False
-
-        known = dict((seq, (duration, url))
-                     for seq, duration, url in _LIVE['segments'])
-        previous_newest = _LIVE['sequence']
-        for seq, duration, url in entries:
-            known[seq] = (duration, url)
-
-        # Quante posizioni nuove sono state aggiunte in coda: serve a
-        # rinumerare le sequenze senza buchi.
-        appended = len([seq for seq, _d, _u in entries if seq > previous_newest])
-        if previous_newest < 0:
-            emit_last = newest
-        else:
-            emit_last = _LIVE['emit_last'] + appended
-
-        target = _playlist_target(text) or _LIVE['target'] or 4.0
-        window = max(6, min(10, int(round(30.0 / target))))
-        ordered = sorted(known)[-window:]
-        segments = [(seq, known[seq][0], known[seq][1]) for seq in ordered]
-        first_emit = max(0, emit_last - len(segments) + 1)
-        emit_last = first_emit + len(segments) - 1
-        emitted = [
-            (first_emit + index, duration, url)
-            for index, (_seq, duration, url) in enumerate(segments)
-        ]
-
-        changed = newest != previous_newest
-        _LIVE['segments'] = segments
-        _LIVE['emit_last'] = emit_last
-        _LIVE['text'] = _build_playlist(text, emitted)
-        _LIVE['base_url'] = base_url
-        _LIVE['sequence'] = newest
-        if target > 0:
-            _LIVE['target'] = target
+        changed, segments = _merge_window(_LIVE, text, base_url)
+        if changed is None:
+            return False
         _LIVE['fetched_at'] = now
         if changed:
             # La finestra è avanzata: il feed non è fermo, quindi si tornano
@@ -1433,6 +1609,114 @@ def _live_publish(text, base_url):
     # quelli vecchi restano in coda solo se sono ancora nella finestra.
     _segments.prefetch([url for _seq, _duration, url in segments])
     return changed
+
+
+def _audio_publish(text, base_url):
+    """Finestra locale della rendition audio separata."""
+    global _AUDIO_URLS
+
+    now = time.time()
+    with _AUDIO_LOCK:
+        changed, segments = _merge_window(_AUDIO, text, base_url)
+        if changed is None:
+            return False
+        _AUDIO['fetched_at'] = now
+        _AUDIO['failures'] = 0
+
+    _AUDIO_URLS = set(url for _seq, _duration, url in segments)
+    _audio_segments.prefetch([url for _seq, _duration, url in segments])
+    return changed
+
+
+def _refresh_audio(gen=None):
+    """Aggiorna la playlist dell'audio separato, se lo stream ne ha una."""
+    url = _PROXY.get('audio_url') or ''
+    if not url:
+        return False
+
+    with _AUDIO_LOCK:
+        if gen is not None and gen != _AUDIO['generation']:
+            return False
+        gen = _AUDIO['generation']
+        now = time.time()
+        if _AUDIO['busy']:
+            return False
+        if (_AUDIO['text']
+                and now - _AUDIO['last_try'] < _AUDIO_REFRESH_EVERY):
+            return False
+        _AUDIO['busy'] = True
+        _AUDIO['last_try'] = now
+
+    changed = False
+    try:
+        text, base_url = _fetch_playlist_once(url)
+        with _AUDIO_LOCK:
+            stale = gen != _AUDIO['generation']
+        if not stale:
+            if base_url:
+                _PROXY['audio_url'] = base_url
+            changed = _audio_publish(text, base_url)
+    except Exception as exc:
+        with _AUDIO_LOCK:
+            if gen == _AUDIO['generation']:
+                _AUDIO['failures'] += 1
+                failures = _AUDIO['failures']
+            else:
+                failures = 0
+        if failures == 1 or (failures and failures % 20 == 0):
+            logger.info('timstreams: playlist audio non aggiornata (%s)' % exc)
+    finally:
+        with _AUDIO_LOCK:
+            if gen == _AUDIO['generation']:
+                _AUDIO['busy'] = False
+    return changed
+
+
+def _audio_prime():
+    """Primo riempimento della playlist audio, una volta per stream."""
+    with _AUDIO_LOCK:
+        if _AUDIO['text']:
+            return _AUDIO['text'], _AUDIO['base_url']
+        owner = not _AUDIO['priming']
+        _AUDIO['priming'] = True
+        primed = _AUDIO['primed']
+
+    if not owner:
+        primed.wait(_LIVE_PRIME_WAIT)
+        with _AUDIO_LOCK:
+            return _AUDIO['text'], _AUDIO['base_url']
+
+    text = ''
+    base_url = ''
+    try:
+        url = _PROXY.get('audio_url') or ''
+        for attempt in range(_LIVE_PRIME_TRIES):
+            if not url:
+                break
+            try:
+                text, base_url = _fetch_playlist_once(url)
+                break
+            except Exception:
+                if attempt + 1 < _LIVE_PRIME_TRIES:
+                    time.sleep(1.0)
+        if text:
+            _audio_publish(text, base_url)
+        with _AUDIO_LOCK:
+            return _AUDIO['text'], _AUDIO['base_url']
+    finally:
+        with _AUDIO_LOCK:
+            _AUDIO['priming'] = False
+        primed.set()
+
+
+def _audio_playlist():
+    """Playlist audio per il player: subito dalla cache."""
+    with _AUDIO_LOCK:
+        _AUDIO['last_request'] = time.time()
+    text, base_url = _audio_prime()
+    if not text:
+        raise IOError('playlist audio non disponibile')
+    return text, base_url
 
 
 def _ticket_reset():
@@ -1480,11 +1764,17 @@ def _refresh_stream(gen=None):
     try:
         response.raise_for_status()
         master_url = _unpack_ticket(response.content, ticket)
-        media_url, text = _extract_media_playlist(
+    except Exception:
+        _ticket_reset()
+        return None
+
+    try:
+        media_url, text, master_info, audio_url = _extract_streams(
             master_url, referer or (host + '/')
         )
     except Exception:
-        _ticket_reset()
+        # Errore di rete o corpo temporaneamente non HLS: il ticket resta
+        # valido per il prossimo tentativo (solo 403/404/410 lo invalidano).
         return None
 
     if not _is_media_playlist(text):
@@ -1494,7 +1784,14 @@ def _refresh_stream(gen=None):
         with _LIVE_LOCK:
             if gen != _LIVE['generation']:
                 return None
-    _PROXY['media_url'] = media_url
+    with _PROXY_LOCK:
+        _PROXY['media_url'] = media_url
+        if audio_url:
+            _PROXY['master_info'] = master_info
+            _PROXY['audio_url'] = audio_url
+        elif not _PROXY.get('audio_url'):
+            # Flusso senza rendition separata: aggiorna solo se non c'era.
+            _PROXY['master_info'] = master_info
     return text, media_url
 
 
@@ -1508,7 +1805,13 @@ def _full_resolve(gen):
         if not stream_page:
             return None
 
-        media_url, referer, ticket = _resolve_stream(stream_page)
+        _RESOLVE_TLS.last = None
+        _RESOLVE_TLS.defer = True
+        try:
+            media_url, referer, ticket = _resolve_stream(stream_page)
+        finally:
+            _RESOLVE_TLS.defer = False
+        resolved = getattr(_RESOLVE_TLS, 'last', None)
 
         # Se nel frattempo è partito un altro canale, questo ticket non vale.
         with _LIVE_LOCK:
@@ -1518,8 +1821,17 @@ def _full_resolve(gen):
             _TICKET['url'] = ticket
             _TICKET['referer'] = referer or stream_page
 
-        _PROXY['media_url'] = media_url
-        _PROXY['referer'] = referer or _PROXY['referer']
+        with _PROXY_LOCK:
+            _PROXY['media_url'] = media_url
+            _PROXY['referer'] = referer or _PROXY['referer']
+            if resolved is not None:
+                master_info = resolved['master_info']
+                audio_url = resolved['audio_url']
+                if audio_url:
+                    _PROXY['master_info'] = master_info
+                    _PROXY['audio_url'] = audio_url
+                elif not _PROXY.get('audio_url'):
+                    _PROXY['master_info'] = master_info
 
         # Il token cambia a ogni risoluzione anche quando la finestra servita è
         # la stessa: logghiamo solo se la playlist è realmente avanzata, così
@@ -1575,6 +1887,7 @@ def _full_resolve_worker(gen):
             stale = gen != _LIVE['generation']
         if not stale:
             advanced = _live_publish(text, base_url)
+            _refresh_audio()
 
     notice = False
     with _LIVE_LOCK:
@@ -1678,6 +1991,7 @@ def _live_update():
             stale = gen != _LIVE['generation']
         if not stale:
             _live_publish(text, base_url)
+            _refresh_audio()
 
     except Exception as exc:
         with _LIVE_LOCK:
@@ -1846,6 +2160,23 @@ _segments = hlsproxy.SegmentCache(
 )
 
 
+def _download_audio_segment(url):
+    """Scarica un segmento della rendition audio separata (ADTS)."""
+    response = _http_get(url, timeout=(5, 20), retries=0)
+    response.raise_for_status()
+    return response.content
+
+
+# L'audio separato non passa dal decodificatore TS e non entra nel
+# diagnostico di banda del video: basta cache e precaricamento.
+_audio_segments = hlsproxy.SegmentCache(
+    download=_download_audio_segment,
+    decode=None,
+    in_window=lambda url: url in _AUDIO_URLS,
+    name='timstreams-audio'
+)
+
+
 def _warm_up_stream():
     """Prepara in anticipo la playlist e i primi segmenti.
 
@@ -1858,12 +2189,55 @@ def _warm_up_stream():
         try:
             text, base_url = _live_prime()
             _segments.prefetch(_playlist_segments(text, base_url))
+            if _PROXY.get('audio_url'):
+                atext, abase = _audio_prime()
+                if atext:
+                    _audio_segments.prefetch(_playlist_segments(atext, abase))
         except Exception as exc:
             logger.info('timstreams: precaricamento non riuscito (%s)' % exc)
 
     thread = threading.Thread(target=run)
     thread.daemon = True
     thread.start()
+
+
+def _local_audio_tag(line):
+    """Tag EXT-X-MEDIA audio con URI relativo alla playlist audio locale."""
+    tag = re.sub(r'URI="[^"]*"', 'URI="audio.m3u8"', line, count=1)
+    if 'DEFAULT=' in tag:
+        tag = re.sub(r'DEFAULT=(YES|NO)', 'DEFAULT=YES', tag)
+    else:
+        tag = tag.replace('#EXT-X-MEDIA:', '#EXT-X-MEDIA:DEFAULT=YES,', 1)
+    return tag
+
+
+def _build_master_playlist(info, video_text):
+    """Master locale con video e audio separati (URI relativi al proxy).
+
+    Il player risolve gli URI rispetto all'URL del master
+    (/p/<sid>/playlist.m3u8), quindi 'video.m3u8' e 'audio.m3u8' diventano
+    le due playlist figlie servite dallo stesso proxy.
+    """
+    variant = info.get('variant_line') or '#EXT-X-STREAM-INF:BANDWIDTH=1'
+    audio = info.get('audio_line') or ''
+    lines = ['#EXTM3U']
+    for line in (video_text or '').splitlines():
+        stripped = line.strip()
+        if (stripped.startswith('#EXT-X-VERSION')
+                or stripped == '#EXT-X-INDEPENDENT-SEGMENTS'):
+            if stripped not in lines:
+                lines.append(stripped)
+    if len(lines) == 1:
+        lines.append('#EXT-X-VERSION:4')
+    if audio:
+        attrs = _tag_attributes(audio)
+        group = attrs.get('GROUP-ID', '')
+        if group and not re.search(r'(?:^|[,:])AUDIO="', variant):
+            variant = variant + ',AUDIO="%s"' % group
+        lines.append(_local_audio_tag(audio))
+    lines.append(variant)
+    lines.append('video.m3u8')
+    return '\n'.join(lines) + '\n'
 
 
 class _LiveBackend(object):
@@ -1874,11 +2248,30 @@ class _LiveBackend(object):
     def playlist(self, upstream):
         if upstream:
             return _fetch_playlist_once(upstream)
+        with _PROXY_LOCK:
+            info = dict(_PROXY.get('master_info') or {})
+            audio_url = _PROXY.get('audio_url') or ''
+        if (audio_url and info.get('variant_line')
+                and info.get('audio_line')):
+            # Master già composto in locale: base_url vuota dice al proxy di
+            # servirlo senza riscrittura.
+            text, _base_url = _live_playlist()
+            if not text:
+                raise IOError('playlist non disponibile')
+            return _build_master_playlist(info, text), ''
         # Cache locale: risposta immediata, aggiornamento in background.
+        return _live_playlist()
+
+    def stream_playlist(self, kind):
+        if kind == 'audio':
+            return _audio_playlist()
         return _live_playlist()
 
     def segment(self, url):
         return _segments.get(url)
+
+    def audio_segment(self, url):
+        return _audio_segments.get(url)
 
     def resource(self, url):
         response = _http_get(url)
@@ -1894,7 +2287,7 @@ _proxy = hlsproxy.Proxy('timstreams', _LiveBackend())
 
 def _start_proxy(media_url, stream_page, source_url='', ticket_url='',
                  announce=False):
-    global _LIVE_URLS
+    global _LIVE_URLS, _AUDIO_URLS
 
     # Ogni riproduzione è una sessione: il diagnostico di banda riparte da zero.
     # announce attiva il popup informativo del sorgente (solo a riproduzione
@@ -1907,6 +2300,7 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url='',
         _PROXY['referer'] = stream_page or (host + '/')
 
         _segments.clear()
+        _audio_segments.clear()
 
         with _TICKET_LOCK:
             _TICKET['url'] = ticket_url or ''
@@ -1936,10 +2330,31 @@ def _start_proxy(media_url, stream_page, source_url='', ticket_url='',
             _LIVE['frozen_noticed'] = False
             _LIVE['generation'] += 1
             _LIVE_URLS = set()
+
+        with _AUDIO_LOCK:
+            old_audio_primed = _AUDIO.get('primed')
+            _AUDIO['text'] = ''
+            _AUDIO['base_url'] = ''
+            _AUDIO['sequence'] = -1
+            _AUDIO['segments'] = []
+            _AUDIO['emit_last'] = -1
+            _AUDIO['fetched_at'] = 0.0
+            _AUDIO['last_try'] = 0.0
+            _AUDIO['last_request'] = now
+            _AUDIO['failures'] = 0
+            _AUDIO['busy'] = False
+            _AUDIO['priming'] = False
+            _AUDIO['target'] = 4.0
+            _AUDIO['primed'] = threading.Event()
+            _AUDIO['generation'] += 1
+            _AUDIO_URLS = set()
+
         if old_primed is not None:
             # Sblocca chi stava aspettando il primo riempimento del canale
             # precedente: il suo evento non verrebbe mai impostato.
             old_primed.set()
+        if old_audio_primed is not None:
+            old_audio_primed.set()
 
         _ensure_live_updater()
         logger.info('timstreams: decodifica PNG con %s' % pngsegment.backend())
