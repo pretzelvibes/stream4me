@@ -44,6 +44,24 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
 from core import httptools, liveevents, pngsegment, support
+try:
+    from core import bandwidth
+except Exception:
+    # Test offline con uno stub del pacchetto core: carica il modulo reale.
+    import importlib.util
+
+    _bw_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'core', 'bandwidth.py')
+    _bw_spec = importlib.util.spec_from_file_location(
+        'core.bandwidth', _bw_path)
+    bandwidth = importlib.util.module_from_spec(_bw_spec)
+    sys.modules['core.bandwidth'] = bandwidth
+    _bw_spec.loader.exec_module(bandwidth)
+    try:
+        sys.modules.get('core').bandwidth = bandwidth
+    except Exception:
+        pass
 from platformcode import logger
 
 try:
@@ -1753,6 +1771,12 @@ _SEGMENT_CACHE = OrderedDict()
 _SEGMENT_CACHE_MAX = 8
 _SEGMENT_EVENTS = {}
 
+# Durata (#EXTINF) dei segmenti della finestra corrente, per il diagnostico
+# di banda condiviso: la chiave e' l'URL assoluto del segmento.
+_DURATIONS_LOCK = threading.Lock()
+_SEGMENT_DURATIONS = OrderedDict()
+_SEGMENT_DURATIONS_MAX = 128
+
 # Precaricamento: due thread sovrappongono rete e decodifica, cosi' mentre uno
 # prepara un segmento l'altro sta gia' scaricando il successivo.
 _PREFETCH_COND = threading.Condition()
@@ -1816,6 +1840,41 @@ def _http_get(url, referer=None, timeout=(5, 20)):
     return session.get(url, headers=headers, timeout=timeout)
 
 
+def _remember_durations(text, base_url):
+    """Memorizza la durata dichiarata di ogni segmento della playlist."""
+    entries = []
+    duration = 0.0
+    for line in (text or '').splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('#EXTINF:'):
+            try:
+                duration = float(stripped[8:].split(',')[0])
+            except (TypeError, ValueError):
+                duration = 0.0
+            continue
+        if stripped.startswith('#'):
+            continue
+        if duration > 0:
+            entries.append((urljoin(base_url, stripped), duration))
+        duration = 0.0
+    if not entries:
+        return
+    with _DURATIONS_LOCK:
+        for url, length in entries:
+            _SEGMENT_DURATIONS[url] = length
+            _SEGMENT_DURATIONS.move_to_end(url)
+        while len(_SEGMENT_DURATIONS) > _SEGMENT_DURATIONS_MAX:
+            _SEGMENT_DURATIONS.popitem(last=False)
+
+
+def _segment_duration(url):
+    """Durata dichiarata del segmento, 0 se non e' nella finestra nota."""
+    with _DURATIONS_LOCK:
+        return _SEGMENT_DURATIONS.get(url, 0.0)
+
+
 def _proxy_fetch_playlist(force=False):
     """Legge la playlist con il Referer corretto (cache brevissima)."""
     now = time.time()
@@ -1849,6 +1908,7 @@ def _proxy_fetch_playlist(force=False):
         _PLAYLIST['text'] = text
         _PLAYLIST['base'] = base
         _PLAYLIST['fetched'] = time.time()
+    _remember_durations(text, base)
     return text, base
 
 
@@ -1918,10 +1978,19 @@ def _cache_segment(url, segment):
 
 
 def _download_segment(url):
+    started = time.time()
     response = _http_get(url, referer=_PROXY.get('referer') or None,
                          timeout=(5, 20))
     response.raise_for_status()
-    segment = pngsegment.decode_segment(response.content)
+    raw = response.content
+    elapsed = time.time() - started
+    segment = pngsegment.decode_segment(raw)
+    # Il diagnostico condiviso ricava la qualita' video dal TS decodificato e
+    # misura la banda sui byte realmente scaricati (nessun traffico extra).
+    bandwidth.learn_segment(segment)
+    duration = _segment_duration(url)
+    if duration > 0:
+        bandwidth.sample(len(raw), elapsed, duration)
     _cache_segment(url, segment)
     return segment
 
@@ -2058,6 +2127,7 @@ class _ProxyHandler(http_server.BaseHTTPRequestHandler):
                     used_url = response.url or upstream
                 else:
                     text, used_url = _proxy_fetch_playlist()
+                _remember_durations(text, used_url)
                 data = _proxy_rewrite_playlist(text, used_url, prefix)
                 data = data.encode('utf-8')
                 content_type = 'application/vnd.apple.mpegurl'
@@ -2100,6 +2170,10 @@ def _start_image_proxy(media_url, referer, origin):
     """Avvia il proxy locale e restituisce l'URL della playlist, o None."""
     global _SEGMENT_CACHE
 
+    # Nuova riproduzione: il diagnostico di banda condiviso riparte da zero e
+    # mostrera' il popup informativo del sorgente appena ha una misura reale.
+    bandwidth.start_session('streamcorner', announce=True)
+
     with _PROXY_LOCK:
         _PROXY['media_url'] = media_url
         _PROXY['referer'] = referer or (origin + '/')
@@ -2109,6 +2183,9 @@ def _start_image_proxy(media_url, referer, origin):
             _PLAYLIST['text'] = ''
             _PLAYLIST['base'] = ''
             _PLAYLIST['fetched'] = 0.0
+
+        with _DURATIONS_LOCK:
+            _SEGMENT_DURATIONS.clear()
 
         with _SEGMENT_LOCK:
             _SEGMENT_CACHE = OrderedDict()

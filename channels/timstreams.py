@@ -8,12 +8,31 @@ import calendar
 import re
 import threading
 import time
-from collections import deque
 from datetime import datetime, timedelta
 
 
 from urllib.parse import quote, urljoin, urlparse
 from core import httptools, hlsproxy, liveevents, pngsegment, support
+try:
+    from core import bandwidth
+except Exception:
+    # Test offline con uno stub del pacchetto core: carica il modulo reale.
+    import importlib.util
+    import os
+    import sys
+
+    _bw_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'core', 'bandwidth.py')
+    _bw_spec = importlib.util.spec_from_file_location(
+        'core.bandwidth', _bw_path)
+    bandwidth = importlib.util.module_from_spec(_bw_spec)
+    sys.modules['core.bandwidth'] = bandwidth
+    _bw_spec.loader.exec_module(bandwidth)
+    try:
+        sys.modules.get('core').bandwidth = bandwidth
+    except Exception:
+        pass
 from platformcode import logger
 
 try:
@@ -1764,28 +1783,19 @@ def _live_playlist():
 
 
 # ------------------------------------------------------------
-# Diagnostico di banda
+# Diagnostico di banda (condiviso con StreamCorner e DaddyLive)
 # ------------------------------------------------------------
-# TimStreams serve il flusso in una sola variante da 7-9 Mbit/s: se la linea
-# non tiene il passo il player si svuota e Kodi mostra stalli senza spiegare
-# perché. Misuriamo i download già in corso (nessun traffico aggiuntivo) e,
-# se la media è più lenta della durata dei segmenti, avvisiamo una volta per
-# sessione: così l'utente sa che il limite è la connessione, non l'addon.
+# Il calcolo, gli avvisi e il popup con bitrate/qualita' stanno in
+# core/bandwidth.py. Qui restano il lookup della durata dei segmenti e gli
+# alias usati dai test e dal resto del canale.
 
-_BW_LOCK = threading.Lock()
-_BW_SAMPLES = deque(maxlen=5)
-_BW = {'notified': False, 'logged': False}
-_BW_MIN_SAMPLES = 3       # campioni minimi prima di decidere
-_BW_MIN_MEDIA = 8.0       # secondi di flusso rappresentati dai campioni
-_BW_TOLERANCE = 1.05      # oltre il 5% di deficit la finestra si svuota
-_BW_MIN_BYTES = 100000    # scarta risposte d'errore o pagine HTML
+_BW_LOCK = bandwidth._LOCK
+_BW_SAMPLES = bandwidth._SAMPLES
+_BW = bandwidth._STATE
 
 
 def _bandwidth_reset():
-    with _BW_LOCK:
-        _BW_SAMPLES.clear()
-        _BW['notified'] = False
-        _BW['logged'] = False
+    bandwidth.reset('timstreams')
 
 
 def _segment_duration(url):
@@ -1797,51 +1807,19 @@ def _segment_duration(url):
     return 0.0
 
 
-def _bandwidth_notify(available, required):
-    message = ('%.1f Mbit/s disponibili, il flusso ne richiede %.1f'
-               % (available, required))
-    logger.warning('timstreams: banda insufficiente, ' + message)
-    try:
-        from platformcode import platformtools
-        platformtools.dialog_notification(
-            'Connessione insufficiente', message, icon=1, time=8000,
-            sound=False)
-    except Exception:
-        pass
-
-
 def _bandwidth_sample(url, size, elapsed):
-    """Registra un download reale e avvisa se la linea non regge il live."""
-    if size < _BW_MIN_BYTES or elapsed <= 0:
-        return
+    """Registra un download reale; il diagnostico condiviso decide se avvisare."""
     duration = _segment_duration(url)
     if duration <= 0:
         return
+    bandwidth.sample(size, elapsed, duration)
 
-    with _BW_LOCK:
-        if _BW['notified']:
-            return
-        _BW_SAMPLES.append((size, elapsed, duration))
-        if len(_BW_SAMPLES) < _BW_MIN_SAMPLES:
-            return
-        total_bytes = sum(item[0] for item in _BW_SAMPLES)
-        total_seconds = sum(item[1] for item in _BW_SAMPLES)
-        total_media = sum(item[2] for item in _BW_SAMPLES)
-        if total_seconds <= 0 or total_media < _BW_MIN_MEDIA:
-            return
-        available = total_bytes / total_seconds
-        required = total_bytes / total_media
-        if required <= available * _BW_TOLERANCE:
-            if not _BW['logged']:
-                _BW['logged'] = True
-                logger.debug(
-                    'timstreams: banda ok, %.1f Mbit/s disponibili contro '
-                    '%.1f Mbit/s richiesti'
-                    % (available * 8 / 1e6, required * 8 / 1e6))
-            return
-        _BW['notified'] = True
 
-    _bandwidth_notify(available * 8 / 1e6, required * 8 / 1e6)
+def _decode_and_learn(data):
+    """Decodifica il segmento e ne ricava la qualita' video quando possibile."""
+    segment = decode_segment(data)
+    bandwidth.learn_segment(segment)
+    return segment
 
 
 def _download_raw_segment(url):
@@ -1862,7 +1840,7 @@ def _download_raw_segment(url):
 # elencati nella playlist locale dallo sfratto (il player legge in ritardo).
 _segments = hlsproxy.SegmentCache(
     download=_download_raw_segment,
-    decode=decode_segment,
+    decode=_decode_and_learn,
     in_window=lambda url: url in _LIVE_URLS,
     name='timstreams'
 )
@@ -1914,11 +1892,14 @@ class _LiveBackend(object):
 _proxy = hlsproxy.Proxy('timstreams', _LiveBackend())
 
 
-def _start_proxy(media_url, stream_page, source_url='', ticket_url=''):
+def _start_proxy(media_url, stream_page, source_url='', ticket_url='',
+                 announce=False):
     global _LIVE_URLS
 
     # Ogni riproduzione è una sessione: il diagnostico di banda riparte da zero.
-    _bandwidth_reset()
+    # announce attiva il popup informativo del sorgente (solo a riproduzione
+    # avviata davvero, non nei test che montano il proxy da soli).
+    bandwidth.start_session('timstreams', announce=announce)
 
     with _PROXY_LOCK:
         _PROXY['media_url'] = media_url
@@ -1977,7 +1958,8 @@ def play_stream(item, stream_url):
     da altri canali (es. DaddyLive) che espongono flussi di questo provider.
     """
     media_url, stream_page, ticket_url = _resolve_stream(stream_url)
-    port, sid = _start_proxy(media_url, stream_page, stream_url, ticket_url)
+    port, sid = _start_proxy(media_url, stream_page, stream_url, ticket_url,
+                             announce=True)
     _warm_up_stream()
     local_url = 'http://127.0.0.1:%d/p/%s/playlist.m3u8' % (port, sid)
     logger.info('timstreams: riproduzione da %s' % local_url)
