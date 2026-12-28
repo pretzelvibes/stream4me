@@ -751,7 +751,7 @@ def _event_item(item, event):
 @support.menu
 def mainlist(item):
     top = [
-        ('Eventi live di oggi', ['', 'events']),
+        ('Eventi live', ['', 'events']),
         ('Eventi in evidenza (PPV)', ['', 'featured']),
         ('Eventi per sport', ['', 'sports']),
         ('Canali Italiani 24/7', ['', 'italian']),

@@ -168,7 +168,7 @@ _EVENT_TTL = 3 * 60
 
 # Cache su disco: ogni invocazione di Kodi e' un processo separato, quindi le
 # cache in memoria non sopravvivono alla navigazione tra i menu. Salvando le
-# liste gia' decifrate, tornare su "Eventi Live" entro il TTL e' immediato.
+# liste gia' decifrate, tornare su "Eventi live" entro il TTL e' immediato.
 _CACHE_DIR = {'path': None}
 
 
@@ -2230,7 +2230,7 @@ def _start_image_proxy(media_url, referer, origin):
 @support.menu
 def mainlist(item):
     top = [('Canali', ['', 'canali']),
-           ('Eventi Live', ['', 'eventi']),
+           ('Eventi live', ['', 'eventi']),
            ('In programma', ['', 'eventi_programmati'])]
     return locals()
 

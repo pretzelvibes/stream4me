@@ -548,8 +548,7 @@ def _replay_item(item, replay):
 @support.menu
 def mainlist(item):
     top = [
-        ('Aggiorna lista live', ['', 'refresh_live']),
-        ('Eventi in evidenza', ['', 'featured_events']),
+        ('Eventi live', ['', 'featured_events']),
         ('Tutti gli eventi', ['', 'all_events']),
         ('Eventi per sport', ['', 'genres']),
         ('Canali Sport', ['', 'sports_channels']),
@@ -594,9 +593,24 @@ def _live_event_items(item, catalog):
     return [_event_item(item, event, lookup) for event in eventlist]
 
 
+def _refresh_item(item):
+    title = 'Aggiorna lista live'
+    return item.clone(
+        title=title,
+        fulltitle=title,
+        plot='Forza il ricaricamento della lista degli eventi live',
+        kind='refresh',
+        action='refresh_live'
+    )
+
+
+def _live_event_list(item, catalog):
+    return [_refresh_item(item)] + _live_event_items(item, catalog)
+
+
 def featured_events(item):
     logger.debug()
-    return _live_event_items(item, get_catalog())
+    return _live_event_list(item, get_catalog())
 
 
 def refresh_live(item):
@@ -611,7 +625,7 @@ def refresh_live(item):
         else:
             logger.error('timstreams: aggiornamento lista live fallito')
             _notify_refresh_error()
-    return _live_event_items(item, _catalog_from_data(data))
+    return _live_event_list(item, _catalog_from_data(data))
 
 
 def genres(item):
