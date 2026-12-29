@@ -38,19 +38,27 @@ from html import unescape as html_unescape
 from urllib.parse import urljoin, urlparse
 
 from core import liveevents, support
-from platformcode import logger, platformtools
-
 try:
-    import requests
+    from core import livehttp
 except Exception:
-    requests = None
+    # Test offline con uno stub del pacchetto core: carica il modulo reale.
+    import importlib.util
+    import os
+    import sys
 
-if requests is not None:
+    _lh_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'core', 'livehttp.py')
+    _lh_spec = importlib.util.spec_from_file_location(
+        'core.livehttp', _lh_path)
+    livehttp = importlib.util.module_from_spec(_lh_spec)
+    sys.modules['core.livehttp'] = livehttp
+    _lh_spec.loader.exec_module(livehttp)
     try:
-        from requests.packages.urllib3.exceptions import InsecureRequestWarning
-        requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+        sys.modules.get('core').livehttp = livehttp
     except Exception:
         pass
+from platformcode import logger, platformtools
 
 
 host = support.config.get_channel_url().rstrip('/')
@@ -369,48 +377,21 @@ _ITALIAN_RE = re.compile(
 # HTTP
 # ============================================================
 
-_LOCAL = threading.local()
+_HTTP = livehttp.Client(
+    'daddylive', BROWSER_UA,
+    headers={'Accept-Language': 'en-US,en;q=0.9'})
 
 
 def _session():
-    session = getattr(_LOCAL, 'session', None)
-    if session is None and requests is not None:
-        session = requests.Session()
-        # Alcuni CDN usano certificati non validi su dispositivi vecchi.
-        session.verify = False
-        session.headers.update({
-            'User-Agent': BROWSER_UA,
-            'Accept-Language': 'en-US,en;q=0.9'
-        })
-        _LOCAL.session = session
-    return session
+    return _HTTP.session()
 
 
 def _reset_session():
-    try:
-        delattr(_LOCAL, 'session')
-    except Exception:
-        pass
+    _HTTP.reset_session()
 
 
 def _http_get(url, headers=None, timeout=(6, 20), retries=1):
-    if requests is None:
-        raise RuntimeError('modulo requests non disponibile')
-
-    last_error = None
-    for _attempt in range(retries + 1):
-        session = _session()
-        if session is None:
-            raise RuntimeError('modulo requests non disponibile')
-        try:
-            return session.get(url, headers=headers or {}, timeout=timeout)
-        except Exception as exc:
-            last_error = exc
-            # Una connessione keep-alive può essere stata chiusa dal server:
-            # la ricreiamo e riproviamo una volta.
-            _reset_session()
-
-    raise last_error
+    return _HTTP.get(url, headers=headers, timeout=timeout, retries=retries)
 
 
 # ============================================================

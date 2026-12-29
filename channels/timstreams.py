@@ -33,19 +33,54 @@ except Exception:
         sys.modules.get('core').bandwidth = bandwidth
     except Exception:
         pass
+
+try:
+    from core import hlsplaylist
+except Exception:
+    # Stesso fallback per i test che sostituiscono il pacchetto core.
+    import importlib.util
+    import os
+    import sys
+
+    _hp_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'core', 'hlsplaylist.py')
+    _hp_spec = importlib.util.spec_from_file_location(
+        'core.hlsplaylist', _hp_path)
+    hlsplaylist = importlib.util.module_from_spec(_hp_spec)
+    sys.modules['core.hlsplaylist'] = hlsplaylist
+    _hp_spec.loader.exec_module(hlsplaylist)
+    try:
+        sys.modules.get('core').hlsplaylist = hlsplaylist
+    except Exception:
+        pass
+
+try:
+    from core import livehttp
+except Exception:
+    # Stesso fallback per i test che sostituiscono il pacchetto core.
+    import importlib.util
+    import os
+    import sys
+
+    _lh_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        'core', 'livehttp.py')
+    _lh_spec = importlib.util.spec_from_file_location(
+        'core.livehttp', _lh_path)
+    livehttp = importlib.util.module_from_spec(_lh_spec)
+    sys.modules['core.livehttp'] = livehttp
+    _lh_spec.loader.exec_module(livehttp)
+    try:
+        sys.modules.get('core').livehttp = livehttp
+    except Exception:
+        pass
 from platformcode import logger
 
 try:
     import requests
 except Exception:
     requests = None
-
-if requests is not None:
-    try:
-        from requests.packages.urllib3.exceptions import InsecureRequestWarning
-        requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-    except Exception:
-        pass
 
 
 typo = support.typo
@@ -192,101 +227,39 @@ def _site_url(url):
 # HTTP (sessioni riutilizzate per thread: meno handshake TLS)
 # ============================================================
 
-_LOCAL = threading.local()
-
-_DNS_LOCK = threading.Lock()
-_DNS_NOTICE = False
+_HTTP = livehttp.Client('timstreams', UA, dns_override=True)
 
 
 def _install_dns_override():
     """Attiva l'override DNS via DoH anche per le sessioni requests locali.
 
-    TimStreams non passa da httptools, che è il punto in cui l'addon monta
+    TimStreams non passa da httptools, che e' il punto in cui l'addon monta
     l'adapter responsabile dell'override: senza questa chiamata API, pagina,
     ticket e segmenti userebbero il DNS dell'ISP e i domini bloccati non si
-    aprirebbero. La patch è globale e idempotente, quindi vale per tutte le
-    richieste del processo; la si ripete alla creazione di ogni sessione così
+    aprirebbero. La patch e' globale e idempotente, quindi vale per tutte le
+    richieste del processo; la si ripete alla creazione di ogni sessione cosi'
     un cambio dell'impostazione ha effetto senza riavviare Kodi.
     """
-    global _DNS_NOTICE
-
-    with _DNS_LOCK:
-        try:
-            from core import resolverdns
-            resolverdns.install_dns_override()
-        except Exception as exc:
-            if not _DNS_NOTICE:
-                _DNS_NOTICE = True
-                logger.info('timstreams: override DNS non disponibile (%s)' % exc)
+    _HTTP.install_dns_override()
 
 
 def _session():
-    session = getattr(_LOCAL, 'session', None)
-    if session is None and requests is not None:
-        _install_dns_override()
-        session = requests.Session()
-        session.verify = False
-        session.headers.update({'User-Agent': UA})
-        _LOCAL.session = session
-    return session
+    return _HTTP.session()
 
 
 def _reset_session():
-    session = getattr(_LOCAL, 'session', None)
-    if session is not None:
-        try:
-            session.close()
-        except Exception:
-            pass
-    _LOCAL.session = None
+    _HTTP.reset_session()
 
 
 def _flush_dns(url):
-    """Dimentica l'IP DoH del host dopo un errore di connessione.
-
-    CipherSuiteAdapter fa lo stesso per gli altri canali: la cache DNS dura
-    un'ora e, se l'IP risolto non è più raggiungibile, senza questo flush
-    ogni nuovo tentativo riproverebbe lo stesso indirizzo.
-    """
-    try:
-        hostname = urlparse(url).hostname
-    except Exception:
-        return
-    if not hostname:
-        return
-    try:
-        from core import resolverdns
-        resolverdns.flush(hostname)
-    except Exception:
-        pass
+    _HTTP.flush_dns(url)
 
 
 def _http_get(url, headers=None, timeout=25, referer=None, retries=1):
-    session = _session()
-    if session is None:
-        raise RuntimeError('requests non disponibile')
-
-    request_headers = {
-        'Referer': referer or _PROXY.get('referer') or (host + '/')
-    }
-    if headers:
-        request_headers.update(headers)
-
-    last_error = None
-    for attempt in range(retries + 1):
-        try:
-            return session.get(url, headers=request_headers, timeout=timeout)
-        except Exception as exc:
-            last_error = exc
-            # Un errore di connessione può dipendere da un IP DoH non più
-            # valido: lo togliamo dalla cache prima di riprovare.
-            if (requests is not None and
-                    isinstance(exc, requests.exceptions.ConnectionError)):
-                _flush_dns(url)
-            # Connessione keep-alive scaduta: la ricreiamo e riproviamo una volta.
-            _reset_session()
-            session = _session()
-    raise last_error
+    return _HTTP.get(
+        url, headers=headers, timeout=timeout, referer=referer,
+        retries=retries,
+        default_referer=lambda: _PROXY.get('referer') or (host + '/'))
 
 
 # ============================================================
@@ -1451,25 +1424,6 @@ _LIVE_PRIME_TRIES = 3
 _LIVE_PRIME_WAIT = 25.0
 
 
-def _is_playlist(text):
-    """True se il testo � un manifest HLS e non una pagina d'errore.
-
-    I CDN rispondono a volte con un corpo di poche righe ("Not Found") anche
-    senza uno stato HTTP di errore: senza questo controllo quel testo verrebbe
-    trattato come playlist, generando segmenti con durata zero.
-    """
-    return bool(text) and '#EXTM3U' in text[:200]
-
-
-def _is_media_playlist(text):
-    """True se il testo � una playlist multimediale (non un master)."""
-    if not _is_playlist(text):
-        return False
-    if '#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text:
-        return False
-    return '#EXTINF' in text
-
-
 def _fetch_playlist_once(url):
     """Legge una playlist senza rifare la risoluzione completa.
 
@@ -1486,172 +1440,15 @@ def _fetch_playlist_once(url):
     return text, (response.url or url)
 
 
-def _playlist_entries(text, base_url):
-    """[(sequenza, durata, url)] di una playlist multimediale.
-
-    La media-sequence è l'unico identificativo stabile di un segmento: gli URL
-    possono cambiare firma fra un ticket e l'altro, la sequenza no.
-    """
-    if not text or '#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text:
-        return []
-    sequence = _playlist_sequence(text)
-    if sequence < 0:
-        sequence = 0
-    entries = []
-    duration = 0.0
-    index = 0
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('#EXTINF:'):
-            try:
-                duration = float(stripped[8:].split(',')[0])
-            except (TypeError, ValueError):
-                duration = 0.0
-            continue
-        if stripped.startswith('#'):
-            continue
-        # Un segmento senza durata valida non va mai pubblicato: il player
-        # calcola l'anticipo live dividendo per la durata del segmento e un
-        # valore zero lo farebbe terminare (divisione per zero in
-        # inputstream.adaptive).
-        if duration > 0:
-            entries.append((
-                sequence + index,
-                duration,
-                urljoin(base_url, stripped)
-            ))
-        index += 1
-        duration = 0.0
-    return entries
-
-
-def _playlist_segments(text, base_url):
-    """URL assoluti dei segmenti di una playlist multimediale."""
-    return [url for _seq, _duration, url in _playlist_entries(text, base_url)]
-
-
-def _playlist_sequence(text):
-    """Numero di sequenza della playlist (-1 se assente)."""
-    match = re.search(r'#EXT-X-MEDIA-SEQUENCE:(\d+)', text or '')
-    return int(match.group(1)) if match else -1
-
-
-def _playlist_target(text):
-    """Durata nominale di un segmento (#EXT-X-TARGETDURATION)."""
-    match = re.search(r'#EXT-X-TARGETDURATION:\s*([0-9.]+)', text or '')
-    try:
-        return float(match.group(1)) if match else 0.0
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _build_playlist(source_text, segments):
-    """Playlist locale con i segmenti accumulati.
-
-    Le sequenze sono rinumerate in modo contiguo: quando il server salta da
-    una finestra all'altra (anche di sette posizioni) non devono apparire
-    buchi, altrimenti il player crede che manchino dei segmenti.
-
-    Del manifest sorgente si tengono solo le direttive valide per l'intera
-    playlist (versione e segmenti indipendenti). Gli eventi lunghi come
-    Floracing includono nell'header l'intera cronologia dell'evento:
-    #EXT-X-DISCONTINUITY, #EXT-X-DISCONTINUITY-SEQUENCE, #EXT-X-DATERANGE,
-    #EXT-X-START, #EXT-X-PLAYLIST-TYPE:EVENT. Copiando
-    #EXT-X-DISCONTINUITY prima della finestra locale, inputstream.adaptive
-    #crea un secondo periodo e lascia la rappresentazione originale senza
-    #segmenti né contenitore ("unhandled representation container type"),
-    #disabilitando il video. Le vecchie DATERANGE inoltre non corrispondono
-    #più ai segmenti pubblicati.
-    """
-    lines = ['#EXTM3U']
-    for line in (source_text or '').splitlines():
-        stripped = line.strip()
-        if (stripped.startswith('#EXT-X-VERSION')
-                or stripped == '#EXT-X-INDEPENDENT-SEGMENTS'):
-            if stripped not in lines:
-                lines.append(stripped)
-
-    longest = max([duration for _seq, duration, _url in segments] + [0.0])
-    lines.append('#EXT-X-TARGETDURATION:%d' % max(1, int(longest + 0.999)))
-    lines.append('#EXT-X-MEDIA-SEQUENCE:%d' % segments[0][0])
-    for _seq, duration, url in segments:
-        lines.append('#EXTINF:%.3f,' % duration)
-        lines.append(url)
-    return '\n'.join(lines) + '\n'
-
-
-def _live_stale_limit():
-    """Da quanti secondi una finestra ferma va considerata bloccata.
-
-    Una finestra contiene quattro segmenti: se non avanza per metà della sua
-    durata il player rischia di restare a secco. Sui canali (4 s per segmento)
-    sono 8 s; sugli eventi (6 s) 12 s.
-    """
-    with _LIVE_LOCK:
-        target = _LIVE['target'] or 4.0
-    return max(6.0, 2.0 * target)
-
-
-def _merge_window(state, text, base_url):
-    """Unisce la nuova finestra ai segmenti già noti di una playlist live.
-
-    Il server consegna quattro segmenti per volta, che si sovrappongono alla
-    finestra precedente: accumulandoli la playlist locale resta più lunga di
-    una singola finestra, così il player ha sempre da dove ripartire.
-
-    Restituisce (cambiata, segmenti): cambiata è None se la finestra va
-    ignorata (vuota o più vecchia di quella già pubblicata). Lo stato deve
-    essere già protetto dal lock del chiamante.
-    """
-    entries = _playlist_entries(text, base_url)
-    if not entries:
-        return None, []
-
-    newest = entries[-1][0]
-    if state['sequence'] >= 0 and newest < state['sequence']:
-        # Una risoluzione in background può finire dopo che il ticket ha
-        # già consegnato una finestra più recente: non riavvolgiamo il
-        # player con una playlist vecchia. Un salto enorme invece è un
-        # riavvio della numerazione lato server e va accettato.
-        if state['sequence'] - newest < 1000:
-            return None, []
-
-    known = dict((seq, (duration, url))
-                 for seq, duration, url in state['segments'])
-    previous_newest = state['sequence']
-    for seq, duration, url in entries:
-        known[seq] = (duration, url)
-
-    # Quante posizioni nuove sono state aggiunte in coda: serve a
-    # rinumerare le sequenze senza buchi.
-    appended = len([seq for seq, _d, _u in entries if seq > previous_newest])
-    if previous_newest < 0:
-        emit_last = newest
-    else:
-        emit_last = state['emit_last'] + appended
-
-    target = _playlist_target(text) or state['target'] or 4.0
-    window = max(6, min(10, int(round(30.0 / target))))
-    ordered = sorted(known)[-window:]
-    segments = [(seq, known[seq][0], known[seq][1]) for seq in ordered]
-    first_emit = max(0, emit_last - len(segments) + 1)
-    emit_last = first_emit + len(segments) - 1
-    emitted = [
-        (first_emit + index, duration, url)
-        for index, (_seq, duration, url) in enumerate(segments)
-    ]
-
-    changed = newest != previous_newest
-    state['segments'] = segments
-    state['emit_last'] = emit_last
-    state['text'] = _build_playlist(text, emitted)
-    state['base_url'] = base_url
-    state['sequence'] = newest
-    if target > 0:
-        state['target'] = target
-    return changed, segments
+# Utility HLS condivise con StreamCorner (core/hlsplaylist.py).
+_is_playlist = hlsplaylist.is_playlist
+_is_media_playlist = hlsplaylist.is_media_playlist
+_playlist_entries = hlsplaylist.entries
+_playlist_segments = hlsplaylist.segments
+_playlist_sequence = hlsplaylist.sequence
+_playlist_target = hlsplaylist.target_duration
+_build_playlist = hlsplaylist.build_playlist
+_merge_window = hlsplaylist.merge_window
 
 
 def _live_publish(text, base_url):

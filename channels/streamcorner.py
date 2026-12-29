@@ -23,27 +23,24 @@
 # blob corner.wasm incorporato nell'addon (channels/streamcorner_wasm.py).
 # ------------------------------------------------------------
 
-import binascii
 import base64
+import binascii
 import datetime
 import hashlib
-import http.server as http_server
 import json
 import os
 import random
 import re
-import socket
-import socketserver
 import struct
 import sys
 import threading
 import time
 import unicodedata
-from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
-from core import httptools, liveevents, pngsegment, support
+from core import (hlsplaylist, hlsproxy, httptools, liveevents, livehttp,
+                  pngsegment, support)
 try:
     from core import bandwidth
 except Exception:
@@ -78,18 +75,6 @@ host = support.config.get_channel_url().rstrip('/')
 _LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'lib')
 if os.path.isdir(_LIB_DIR) and _LIB_DIR not in sys.path:
     sys.path.append(_LIB_DIR)
-
-try:
-    import requests
-except Exception:
-    requests = None
-
-if requests is not None:
-    try:
-        from requests.packages.urllib3.exceptions import InsecureRequestWarning
-        requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
-    except Exception:
-        pass
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.0.0')
@@ -1755,35 +1740,19 @@ def _resolve_embed(url, depth=0, seen=None, referer=None):
 # ============================================================
 #
 # Alcuni provider (embedme.cfd per gli eventi ESPN) servono i segmenti
-# MPEG-TS dentro PNG: inputstream.adaptive non li capisce. Il proxy scarica
-# la playlist con il Referer giusto, riscrive i segmenti verso 127.0.0.1 e
-# li decodifica in TS prima di consegnarli al player.
+# MPEG-TS dentro PNG: inputstream.adaptive non li capisce. Il proxy condiviso
+# di core/hlsproxy.py scarica la playlist con il Referer giusto, riscrive i
+# segmenti verso 127.0.0.1 e li consegna decodificati in TS.
 #
-# La decodifica (KWP1 / TS / TIKTIKPX+gzip) e' in core/pngsegment.py,
-# derivata dal decoder del canale TimStreams. Cache e prefetch evitano di far
-# aspettare il player a ogni segmento, cosa importante sui dispositivi lenti.
+# Cache, prefetch, server HTTP e decodifica stanno nei moduli condivisi
+# core/hlsproxy.py, core/hlsplaylist.py e core/pngsegment.py: qui restano solo
+# il download, la decodifica PNG e il backend specifico di StreamCorner.
 
 _PROXY_LOCK = threading.Lock()
-_SEGMENT_LOCK = threading.Lock()
-_SEGMENT_CACHE = OrderedDict()
-# La playlist contiene al massimo 7-8 segmenti: la cache deve poterli tenere
-# tutti, altrimenti si rischia di riscaricare un segmento ancora in lista.
-_SEGMENT_CACHE_MAX = 8
-_SEGMENT_EVENTS = {}
-
-# Durata (#EXTINF) dei segmenti della finestra corrente, per il diagnostico
-# di banda condiviso: la chiave e' l'URL assoluto del segmento.
-_DURATIONS_LOCK = threading.Lock()
-_SEGMENT_DURATIONS = OrderedDict()
-_SEGMENT_DURATIONS_MAX = 128
-
-# Precaricamento: due thread sovrappongono rete e decodifica, cosi' mentre uno
-# prepara un segmento l'altro sta gia' scaricando il successivo.
-_PREFETCH_COND = threading.Condition()
-_PREFETCH_QUEUE = deque()
-_PREFETCH_THREADS = []
-_PREFETCH_WORKERS = 2
-_PREFETCH_MAX = 6
+_PROXY = {
+    'media_url': '',
+    'referer': '',
+}
 
 # Ultima playlist valida: adaptive la richiede spesso, ma gli URL dei segmenti
 # hanno una firma che cambia nel tempo. Una cache breve evita richieste inutili
@@ -1792,87 +1761,40 @@ _PLAYLIST_LOCK = threading.Lock()
 _PLAYLIST = {'text': '', 'base': '', 'fetched': 0.0}
 _PLAYLIST_TTL = 1.5
 
-_PROXY = {
-    'server': None,
-    'port': 0,
-    'sid': '',
-    'media_url': '',
-    'referer': '',
-}
+# Durate #EXTINF e finestra corrente, condivise con il diagnostico di banda.
+_DURATIONS = hlsplaylist.DurationStore()
+_WINDOW = set()
 
-_LOCAL = threading.local()
-_DNS_LOCK = threading.Lock()
-_DNS_NOTICE = False
+_HTTP = livehttp.Client('streamcorner', UA, dns_override=True)
 
 
 def _install_dns_override():
     """Attiva l'override DNS anche per le sessioni requests del proxy."""
-    global _DNS_NOTICE
-
-    with _DNS_LOCK:
-        try:
-            from core import resolverdns
-            resolverdns.install_dns_override()
-        except Exception as exc:
-            if not _DNS_NOTICE:
-                _DNS_NOTICE = True
-                logger.info('streamcorner: override DNS non disponibile (%s)' % exc)
+    _HTTP.install_dns_override()
 
 
 def _session():
-    session = getattr(_LOCAL, 'session', None)
-    if session is None and requests is not None:
-        _install_dns_override()
-        session = requests.Session()
-        session.verify = False
-        session.headers.update({'User-Agent': UA})
-        _LOCAL.session = session
-    return session
+    return _HTTP.session()
 
 
 def _http_get(url, referer=None, timeout=(5, 20)):
-    session = _session()
-    if session is None:
-        raise RuntimeError('requests non disponibile')
-    headers = {'Accept': '*/*'}
-    if referer:
-        headers['Referer'] = referer
-    return session.get(url, headers=headers, timeout=timeout)
+    return _HTTP.get(url, headers={'Accept': '*/*'}, referer=referer,
+                     timeout=timeout, retries=0)
 
 
 def _remember_durations(text, base_url):
     """Memorizza la durata dichiarata di ogni segmento della playlist."""
-    entries = []
-    duration = 0.0
-    for line in (text or '').splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith('#EXTINF:'):
-            try:
-                duration = float(stripped[8:].split(',')[0])
-            except (TypeError, ValueError):
-                duration = 0.0
-            continue
-        if stripped.startswith('#'):
-            continue
-        if duration > 0:
-            entries.append((urljoin(base_url, stripped), duration))
-        duration = 0.0
-    if not entries:
-        return
-    with _DURATIONS_LOCK:
-        for url, length in entries:
-            _SEGMENT_DURATIONS[url] = length
-            _SEGMENT_DURATIONS.move_to_end(url)
-        while len(_SEGMENT_DURATIONS) > _SEGMENT_DURATIONS_MAX:
-            _SEGMENT_DURATIONS.popitem(last=False)
+    _DURATIONS.remember(text, base_url)
 
 
 def _segment_duration(url):
     """Durata dichiarata del segmento, 0 se non e' nella finestra nota."""
-    with _DURATIONS_LOCK:
-        return _SEGMENT_DURATIONS.get(url, 0.0)
+    return _DURATIONS.get(url)
+
+
+def _playlist_segments(text, base_url):
+    """URL assoluti dei segmenti di una playlist multimediale."""
+    return hlsplaylist.segments(text, base_url)
 
 
 def _proxy_fetch_playlist(force=False):
@@ -1892,7 +1814,7 @@ def _proxy_fetch_playlist(force=False):
         response = _http_get(media_url, referer=referer, timeout=(4, 10))
         response.raise_for_status()
         text = response.text or ''
-        if '#EXTM3U' not in text:
+        if not hlsplaylist.is_playlist(text):
             raise IOError('risposta non HLS')
         base = response.url or media_url
     except Exception:
@@ -1912,263 +1834,99 @@ def _proxy_fetch_playlist(force=False):
     return text, base
 
 
-def _proxy_rewrite_playlist(text, base_url, prefix):
-    """Riscrive gli URL della playlist verso il proxy locale."""
-    is_master = '#EXT-X-STREAM-INF' in text or '#EXT-X-MEDIA:' in text
-    output = []
+def _publish_window(text, base_url):
+    """Aggiorna la finestra protetta dallo sfratto e avvia il prefetch."""
+    global _WINDOW
 
-    for line in (text or '').splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-
-        if stripped.startswith('#'):
-            def replace_uri(match):
-                uri = match.group(2)
-                if not uri or uri.startswith('data:'):
-                    return match.group(0)
-                absolute = urljoin(base_url, uri)
-                endpoint = 'playlist.m3u8' if is_master else 'segment.ts'
-                return (match.group(1) + prefix + endpoint + '?u='
-                        + quote(absolute.encode('utf-8'), safe='')
-                        + match.group(3))
-
-            output.append(re.sub(r'(URI=")([^"]+)(")', replace_uri, line))
-            continue
-
-        absolute = urljoin(base_url, stripped)
-        endpoint = 'playlist.m3u8' if is_master else 'segment.ts'
-        output.append(prefix + endpoint + '?u='
-                      + quote(absolute.encode('utf-8'), safe=''))
-
-    return '\n'.join(output) + '\n'
+    urls = _playlist_segments(text, base_url)
+    if not urls:
+        return []
+    _WINDOW = set(urls)
+    _prefetch_segments(urls)
+    return urls
 
 
-def _playlist_segments(text, base_url):
-    """URL assoluti dei segmenti di una playlist multimediale."""
-    segments = []
-    for line in (text or '').splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith('#'):
-            continue
-        segments.append(urljoin(base_url, stripped))
-    return segments
-
-
-def _cache_touch(url):
-    try:
-        segment = _SEGMENT_CACHE.pop(url)
-    except KeyError:
-        return
-    _SEGMENT_CACHE[url] = segment
-
-
-def _cache_segment(url, segment):
-    with _SEGMENT_LOCK:
-        _SEGMENT_CACHE[url] = segment
-        while len(_SEGMENT_CACHE) > _SEGMENT_CACHE_MAX:
-            victim = None
-            for key in _SEGMENT_CACHE:
-                if key != url:
-                    victim = key
-                    break
-            if victim is None:
-                break
-            _SEGMENT_CACHE.pop(victim)
-
-
-def _download_segment(url):
+def _download_raw_segment(url):
     started = time.time()
     response = _http_get(url, referer=_PROXY.get('referer') or None,
                          timeout=(5, 20))
     response.raise_for_status()
     raw = response.content
     elapsed = time.time() - started
-    segment = pngsegment.decode_segment(raw)
-    # Il diagnostico condiviso ricava la qualita' video dal TS decodificato e
-    # misura la banda sui byte realmente scaricati (nessun traffico extra).
-    bandwidth.learn_segment(segment)
     duration = _segment_duration(url)
     if duration > 0:
         bandwidth.sample(len(raw), elapsed, duration)
-    _cache_segment(url, segment)
+    return raw
+
+
+def _decode_and_learn(raw):
+    segment = pngsegment.decode_segment(raw)
+    bandwidth.learn_segment(segment)
     return segment
 
 
+_segments = hlsproxy.SegmentCache(
+    download=_download_raw_segment,
+    decode=_decode_and_learn,
+    in_window=lambda url: url in _WINDOW,
+    name='streamcorner'
+)
+
+
+def _download_segment(url):
+    """Scarica e decodifica subito un segmento (senza passare dalla cache)."""
+    return _decode_and_learn(_download_raw_segment(url))
+
+
 def _get_segment(url):
-    with _SEGMENT_LOCK:
-        cached = _SEGMENT_CACHE.get(url)
-        if cached is not None:
-            _cache_touch(url)
-            return cached
-        event = _SEGMENT_EVENTS.get(url)
-        if event is None:
-            event = threading.Event()
-            _SEGMENT_EVENTS[url] = event
-            owner = True
-        else:
-            owner = False
-
-    if not owner:
-        # Un altro thread (proxy o precaricamento) sta gia' decodificando lo
-        # stesso segmento: aspettiamo invece di scaricarlo due volte.
-        event.wait(60)
-        with _SEGMENT_LOCK:
-            cached = _SEGMENT_CACHE.get(url)
-            if cached is not None:
-                _cache_touch(url)
-                return cached
-        return _download_segment(url)
-
-    try:
-        return _download_segment(url)
-    finally:
-        with _SEGMENT_LOCK:
-            _SEGMENT_EVENTS.pop(url, None)
-        event.set()
-
-
-def _prefetch_worker():
-    while True:
-        with _PREFETCH_COND:
-            while not _PREFETCH_QUEUE:
-                _PREFETCH_COND.wait()
-            url = _PREFETCH_QUEUE.popleft()
-        try:
-            _get_segment(url)
-        except Exception:
-            pass
-
-
-def _start_prefetch_workers():
-    """Avvia (una sola volta) i thread che preparano i segmenti in anticipo."""
-    global _PREFETCH_THREADS
-
-    alive = [thread for thread in _PREFETCH_THREADS if thread.is_alive()]
-    _PREFETCH_THREADS = alive
-    while len(alive) < _PREFETCH_WORKERS:
-        thread = threading.Thread(target=_prefetch_worker)
-        thread.daemon = True
-        thread.start()
-        alive.append(thread)
-        _PREFETCH_THREADS = alive
+    return _segments.get(url)
 
 
 def _prefetch_segments(segment_urls):
     """Accoda i segmenti mancanti nell'ordine in cui il player li chiedera'."""
-    if not segment_urls:
-        return
-
-    with _SEGMENT_LOCK:
-        pending = set(_PREFETCH_QUEUE)
-        candidates = []
-        for url in segment_urls:
-            if not url or url in pending:
-                continue
-            if url in _SEGMENT_CACHE or url in _SEGMENT_EVENTS:
-                continue
-            candidates.append(url)
-            pending.add(url)
-
-    if not candidates:
-        return
-
-    _start_prefetch_workers()
-
-    with _PREFETCH_COND:
-        room = _PREFETCH_MAX - len(_PREFETCH_QUEUE)
-        if room > 0:
-            _PREFETCH_QUEUE.extend(candidates[:room])
-        _PREFETCH_COND.notify_all()
+    _segments.prefetch(segment_urls)
 
 
-class _ProxyServer(socketserver.ThreadingMixIn, http_server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class _StreamCornerBackend(object):
+    """Collega il proxy generico di core/hlsproxy.py a StreamCorner."""
 
-    def handle_error(self, request, client_address):
-        # Connessioni chiuse dal player: non sono errori da loggare.
-        if isinstance(sys.exc_info()[1], (socket.error, socket.timeout)):
-            return
-        socketserver.BaseServer.handle_error(self, request, client_address)
+    name = 'streamcorner'
+
+    def playlist(self, upstream):
+        if upstream:
+            response = _http_get(
+                upstream, referer=_PROXY.get('referer') or None,
+                timeout=(4, 10))
+            response.raise_for_status()
+            text = response.text or ''
+            if not hlsplaylist.is_playlist(text):
+                raise IOError('risposta non HLS')
+            used_url = response.url or upstream
+            _remember_durations(text, used_url)
+        else:
+            text, used_url = _proxy_fetch_playlist()
+        _publish_window(text, used_url)
+        return text, used_url
+
+    def segment(self, url):
+        return _segments.get(url)
+
+    def resource(self, url):
+        response = _http_get(url, referer=_PROXY.get('referer') or None,
+                             timeout=(5, 20))
+        response.raise_for_status()
+        data = response.content
+        content_type = str(response.headers.get('Content-Type')
+                           or 'application/octet-stream')
+        return data, content_type
 
 
-class _ProxyHandler(http_server.BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    timeout = 30
-    # Il player legge da 127.0.0.1: senza Nagle la playlist arriva subito.
-    disable_nagle_algorithm = True
-
-    def do_GET(self):
-        self._serve(True)
-
-    def do_HEAD(self):
-        self._serve(False)
-
-    def _serve(self, with_body):
-        parsed = urlparse(self.path)
-        prefix = '/p/%s/' % _PROXY.get('sid', '')
-        if not _PROXY.get('sid') or not parsed.path.startswith(prefix):
-            self.send_error(404)
-            return
-
-        route = parsed.path[len(prefix):]
-        params = parse_qs(parsed.query)
-        upstream = params.get('u', [''])[0]
-
-        try:
-            if route == 'playlist.m3u8':
-                if upstream:
-                    response = _http_get(
-                        upstream, referer=_PROXY.get('referer') or None,
-                        timeout=(4, 10))
-                    response.raise_for_status()
-                    text = response.text or ''
-                    used_url = response.url or upstream
-                else:
-                    text, used_url = _proxy_fetch_playlist()
-                _remember_durations(text, used_url)
-                data = _proxy_rewrite_playlist(text, used_url, prefix)
-                data = data.encode('utf-8')
-                content_type = 'application/vnd.apple.mpegurl'
-                if '#EXT-X-STREAM-INF' not in text:
-                    _prefetch_segments(_playlist_segments(text, used_url))
-
-            elif route == 'segment.ts':
-                if not upstream:
-                    self.send_error(404)
-                    return
-                data = _get_segment(upstream)
-                content_type = 'video/mp2t'
-
-            else:
-                self.send_error(404)
-                return
-
-        except Exception as exc:
-            logger.error('streamcorner proxy %s: %s' % (route, exc))
-            self.send_error(502)
-            return
-
-        self.send_response(200)
-        self.send_header('Content-Type', content_type)
-        self.send_header('Content-Length', str(len(data)))
-        self.send_header('Cache-Control', 'no-cache, no-store, must-revalidate')
-        self.end_headers()
-
-        if with_body:
-            try:
-                self.wfile.write(data)
-            except (socket.error, socket.timeout):
-                pass
-
-    def log_message(self, *args):
-        pass
+_proxy = hlsproxy.Proxy('streamcorner', _StreamCornerBackend())
 
 
 def _start_image_proxy(media_url, referer, origin):
     """Avvia il proxy locale e restituisce l'URL della playlist, o None."""
-    global _SEGMENT_CACHE
+    global _WINDOW
 
     # Nuova riproduzione: il diagnostico di banda condiviso riparte da zero e
     # mostrera' il popup informativo del sorgente appena ha una misura reale.
@@ -2177,37 +1935,19 @@ def _start_image_proxy(media_url, referer, origin):
     with _PROXY_LOCK:
         _PROXY['media_url'] = media_url
         _PROXY['referer'] = referer or (origin + '/')
-        _PROXY['sid'] = binascii.hexlify(os.urandom(8)).decode('ascii')
 
         with _PLAYLIST_LOCK:
             _PLAYLIST['text'] = ''
             _PLAYLIST['base'] = ''
             _PLAYLIST['fetched'] = 0.0
 
-        with _DURATIONS_LOCK:
-            _SEGMENT_DURATIONS.clear()
+        _DURATIONS.clear()
+        _WINDOW = set()
+        _segments.clear()
 
-        with _SEGMENT_LOCK:
-            _SEGMENT_CACHE = OrderedDict()
-
-        with _PREFETCH_COND:
-            while _PREFETCH_QUEUE:
-                _PREFETCH_QUEUE.popleft()
-
-        if _PROXY['server'] is None:
-            server = _ProxyServer(('127.0.0.1', 0), _ProxyHandler)
-            _PROXY['port'] = server.server_address[1]
-            _PROXY['server'] = server
-            thread = threading.Thread(target=server.serve_forever)
-            thread.daemon = True
-            thread.start()
-            logger.info('streamcorner proxy avviato su 127.0.0.1:%d'
-                        % _PROXY['port'])
-            logger.info('streamcorner: decodifica PNG con %s'
-                        % pngsegment.backend())
-
-        port = _PROXY['port']
-        sid = _PROXY['sid']
+        port, sid = _proxy.start()
+        logger.info('streamcorner: decodifica PNG con %s'
+                    % pngsegment.backend())
 
     # Valida subito la playlist e prepara i primi segmenti: se il CDN non
     # risponde meglio un avviso che un errore del player.
@@ -2218,8 +1958,7 @@ def _start_image_proxy(media_url, referer, origin):
                      % (media_url[:80], exc))
         return None
 
-    _start_prefetch_workers()
-    _prefetch_segments(_playlist_segments(text, base))
+    _publish_window(text, base)
     return 'http://127.0.0.1:%d/p/%s/playlist.m3u8' % (port, sid)
 
 
