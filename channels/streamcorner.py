@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # ------------------------------------------------------------
-# Canale per StreamCorner (strmcrnr.st)
+# Canale per StreamCorner (strmcrnr.foo)
 # ------------------------------------------------------------
 #
 # Il sito non espone API REST "normali": ogni provider (canali, NFL, NBA,
@@ -9,10 +9,9 @@
 #
 # Il corpo della richiesta e la risposta sono cifrati due volte:
 #
-#   richiesta esterna: magic(4) + tag(16) + nonce(24) + ct   (modulo WASM)
-#   richiesta interna: magic(4) + iv(8) + tag(12) + ct       (Salsa20/12)
-#   risposta esterna:  magic(4) + tag(16) + nonce(24) + ct   (modulo WASM)
-#   risposta interna:  magic(4) + tag(12) + nonce(8) + ct    (Salsa20/12)
+#   payload interno: tag(4) + guard(12) + nonce(8) + ct       (Salsa20/12)
+#   frame esterno:   "SC\x02\x03" + tag(4) + nonce(12) + payload spezzato
+#                    in due meta' + lunghezza(4)              (modulo WASM)
 #
 # La chiave dello strato interno della risposta e' derivata dal contesto
 # della richiesta (token, iv interno, provider, bucket) piu' una costante
@@ -83,9 +82,9 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 # Costanti del transport (cambiano solo quando il sito ruota le chiavi)
 # ------------------------------------------------------------
 
-_API_KEY = (b'ninjacorner.api.31405378b2e4|7f0d63b18f2b011442e601dbd665a5e2'
-            b'9356b403e89e508907238854fb8722fa')
-_TRANSPORT = b'ninjacorner.transport.89b425de2d'
+_API_KEY = (b'ninjacorner.api.ebde91d970df|cdbcbcc11ad4c5b8128e42b1119713d'
+            b'cb3120265403125bc39447f5dfe49e9a4')
+_TRANSPORT = b'ninjacorner.transport.c7497034fe'
 _OUTER = b'ninjacorner:req:outer:v4'
 _GUARD = b'ninjacorner:req:guard:v4'
 _RESP_OUTER = b'ninjacorner:outer:v3'
@@ -96,14 +95,14 @@ _TOKEN = (b'ninjacorner.token.2026|28d84e4103bc3a15bb1db2db98cfbd696'
 _INNER_KEY = hashlib.sha256(_API_KEY + _TRANSPORT + _OUTER).digest()
 _OUTER_KEY = b'\x00' * 32
 _BUCKET_SECONDS = 300
-_MAGIC = binascii.unhexlify('9cb29c1d')
-_RESP_MAGIC = binascii.unhexlify('67e6e98c')
+_MAGIC = binascii.unhexlify('53430203')       # "SC\x02\x03"
+_REQ_TAG = binascii.unhexlify('8d32ae25')
+_RESP_TAG = binascii.unhexlify('53e782a5')
 
-_P_IN = 0x800000
-# L'uscita deve stare ben oltre l'ingresso: con 8 KB di distanza le risposte
-# grandi (liste NFL, dettagli evento) sovrascrivevano il buffer d'ingresso e
-# la decifratura WASM falliva.
-_P_OUT = 0x900000
+# Export del corner.wasm corrente (vedi channels/streamcorner_wasm.py).
+_WASM_ALLOC = 'afd8d47f7df9c3a'
+_WASM_FREE = 'afb14ba00a535de'
+_WASM_MAIN = 'aa2d0d931cc863c'
 
 # Host noti: usati solo se il sito non ne pubblica di nuovi.
 _FALLBACK_HOSTS = [
@@ -136,6 +135,10 @@ _FALLBACK_HOSTS = [
 
 _HOSTS_TTL = 6 * 3600
 _LIST_TTL = 10 * 60
+# Una cache scaduta puo' essere usata solo come ultimo ripiego per guasti
+# brevi: oltre questa eta' le liste sono troppo vecchie (eventi live ormai
+# passati) e non devono piu' spacciarsi per dati correnti.
+_STALE_MAX_AGE = 6 * 3600
 # Le liste della Home cambiano molto meno spesso di quanto serva per lo stato
 # live: quest'ultimo viene ricalcolato dagli orari a ogni apertura del menu.
 # Una cache piu' lunga evita di ripagare la decifratura WASM ogni 10 minuti,
@@ -237,24 +240,35 @@ def _instance():
 def _crypt(nonce, key, payload, flag1=0, flag2=0):
     """Wrapper WASM del sito.
 
-    (flag1, flag2) = (0, 0) cifra (richiesta), (1, 1) decifra (risposta).
-    Con flag2=0 l'uscita e' piu' lunga di 32 byte, con flag2=1 piu' corta
-    di 16.
+    Layout del buffer d'ingresso: nonce(12) + 12 byte nulli + key(32) +
+    payload. (flag1, flag2) = (0, 0) cifra il payload della richiesta,
+    (1, 1) decifra il payload della risposta. Con flag2=0 l'uscita e' piu'
+    lunga di 16 byte, con flag2=1 piu' corta di 16.
     """
     with _FRAME_LOCK:
         inst = _instance()
-        buf = nonce + key + payload
-        size = len(payload) + (32 if flag2 == 0 else -16)
-        mem = inst.memory
-        mem[_P_IN:_P_IN + len(buf)] = buf
-        mem[_P_OUT:_P_OUT + 65536] = b'\x00' * 65536
-        ret = inst.invoke(2, [_P_IN, len(buf), _P_OUT, max(1, size), flag1, flag2])
-        if ret >= 1 << 31:
-            ret -= 1 << 32
-        if ret < 0 or ret > (1 << 20):
-            logger.error('streamcorner: wasm crypt ha restituito %s' % ret)
-            return b''
-        return bytes(mem[_P_OUT:_P_OUT + ret])
+        buf = nonce + (b'\x00' * 12) + key + payload
+        alloc = len(buf)
+        out_len = max(1, len(payload) + (-16 if flag2 else 32))
+        in_ptr = inst.call_export(_WASM_ALLOC, alloc)
+        out_ptr = inst.call_export(_WASM_ALLOC, out_len)
+        try:
+            mem = inst.memory
+            mem[in_ptr:in_ptr + len(buf)] = buf
+            ret = inst.call_export(_WASM_MAIN, in_ptr, alloc, out_ptr,
+                                   out_len, flag1, flag2)
+            if ret >= 1 << 31:
+                ret -= 1 << 32
+            if ret < 0 or ret > out_len:
+                logger.error('streamcorner: wasm crypt ha restituito %s' % ret)
+                return b''
+            return bytes(mem[out_ptr:out_ptr + ret])
+        finally:
+            try:
+                inst.call_export(_WASM_FREE, in_ptr, alloc)
+                inst.call_export(_WASM_FREE, out_ptr, out_len)
+            except Exception:
+                pass
 
 
 def _rotl(value, bits):
@@ -350,25 +364,33 @@ def _xor(left, right):
 # ============================================================
 
 def _build_body(provider, item_id=None):
+    if isinstance(provider, str):
+        provider = provider.strip().lower()
+        provider_b = provider.encode('utf-8')
+    else:
+        provider_b = bytes(provider)
+        provider = provider_b.decode('utf-8', 'replace').strip().lower()
+
     bucket = int(time.time() * 1000) // (_BUCKET_SECONDS * 1000)
     token = _TOKEN.decode('utf-8')
     plain = json.dumps([token, provider, bucket], separators=(',', ':')).encode('utf-8')
 
     iv = os.urandom(8)
     cipher = _xor(plain, _salsa20_12_stream(_INNER_KEY, iv, len(plain)))
-    tag = hashlib.sha256(_INNER_KEY + iv + cipher + _GUARD).digest()[:12]
-    inner = _MAGIC + iv + tag + cipher
+    guard = hashlib.sha256(_INNER_KEY + iv + cipher + _GUARD).digest()[:12]
+    inner = _REQ_TAG + guard + iv + cipher
 
-    nonce = os.urandom(24)
-    outer = _crypt(nonce, _OUTER_KEY, inner, 0, 0)
-    body = _MAGIC + outer[:16] + nonce + outer[16:]
+    nonce = os.urandom(12)
+    sealed = _crypt(nonce, _OUTER_KEY, inner, 0, 0)
+    if len(sealed) != len(inner) + 16:
+        raise ValueError('streamcorner: crittografia richiesta non valida')
+    head, tail = sealed[:16], sealed[16:]
+    half = len(tail) >> 1
+    body = (_MAGIC + _REQ_TAG + nonce + head[:8] + tail[:half] +
+            head[8:] + tail[half:] + struct.pack('>I', len(tail)))
 
     # Contesto necessario per derivare la chiave dello strato interno
     # della risposta (lo stesso che ricostruisce il browser).
-    if isinstance(provider, str):
-        provider_b = provider.encode('utf-8')
-    else:
-        provider_b = provider
     ctx = {
         'body': body,
         'token': _TOKEN,
@@ -377,20 +399,6 @@ def _build_body(provider, item_id=None):
         'iv': iv,
     }
     return body, ctx
-
-
-def _inner_decrypt(inner):
-    if len(inner) < 25:
-        return None
-    iv = inner[4:12]
-    tag = inner[12:24]
-    cipher = inner[24:]
-    plain = _xor(cipher, _salsa20_12_stream(_INNER_KEY, iv, len(cipher)))
-    check = hashlib.sha256(_INNER_KEY + iv + cipher + _GUARD).digest()[:12]
-    if check != tag:
-        logger.error('streamcorner: tag interno non valido')
-        return None
-    return plain
 
 
 def _response_key(ctx):
@@ -403,24 +411,32 @@ def _decode(raw, ctx=None):
     if not raw:
         return None
 
-    if raw[:4] != _RESP_MAGIC:
+    if raw[:4] != _MAGIC:
         # Alcune risposte (o future versioni) possono essere JSON in chiaro.
         try:
             return json.loads(raw.decode('utf-8'))
         except Exception:
             return None
 
-    if ctx is None or len(raw) < 44:
+    if ctx is None or len(raw) < 40 or raw[4:8] != _RESP_TAG:
         return None
 
     try:
-        mid = _crypt(raw[20:44], hashlib.sha256(ctx['body']).digest(),
-                     raw[4:20] + raw[44:], 1, 1)
+        total = struct.unpack('>I', raw[-4:])[0]
+        half = total >> 1
+        if len(raw) != 40 + total:
+            logger.error('streamcorner: lunghezza envelope risposta non valida')
+            return None
+        nonce = raw[8:20]
+        head = raw[20:28] + raw[28 + half:36 + half]
+        tail = raw[28:28 + half] + raw[36 + half:-4]
+        sealed = head + tail
+        mid = _crypt(nonce, hashlib.sha256(ctx['body']).digest(), sealed, 1, 1)
     except Exception as exc:
         logger.error('streamcorner: decrypt esterno: %s' % exc)
         return None
 
-    if len(mid) < 25 or mid[:4] != _RESP_MAGIC:
+    if len(mid) < 25 or mid[:4] != _RESP_TAG:
         logger.error('streamcorner: envelope risposta non valido')
         return None
 
@@ -531,6 +547,23 @@ def _hosts(force=False):
     return list(hosts)
 
 
+def _stale_list(cache_name, provider):
+    """Cache di ripiego solo se recente: mai liste ferme da giorni."""
+    try:
+        age = time.time() - os.path.getmtime(_cache_file(cache_name))
+    except Exception:
+        return None
+    if age > _STALE_MAX_AGE:
+        logger.info('streamcorner: provider %s: cache scaduta da %.0f ore, ignorata'
+                    % (provider, age / 3600.0))
+        return None
+    stale = _cache_read(cache_name, 0)
+    if stale is not None:
+        logger.info('streamcorner: provider %s: uso cache scaduta (%.0f min)'
+                    % (provider, age / 60.0))
+    return stale
+
+
 def _provider(provider, item_id=None, refresh_hosts=False):
     """Legge un provider (/corner?p=...) provando piu' host data."""
     is_list = item_id in (None, '')
@@ -562,9 +595,8 @@ def _provider(provider, item_id=None, refresh_hosts=False):
         # Il servizio era gia' irraggiungibile poco fa: non tempestare gli host.
         logger.info('streamcorner: servizio in errore, salto il tentativo')
         if cache_name:
-            stale = _cache_read(cache_name, 0)
+            stale = _stale_list(cache_name, provider)
             if stale is not None:
-                logger.info('streamcorner: provider %s: uso cache scaduta' % provider)
                 return stale
         return None
 
@@ -590,9 +622,8 @@ def _provider(provider, item_id=None, refresh_hosts=False):
     if parsed is None:
         _FAIL_CACHE['ts'] = time.time()
         if cache_name:
-            stale = _cache_read(cache_name, 0)
+            stale = _stale_list(cache_name, provider)
             if stale is not None:
-                logger.info('streamcorner: provider %s: uso cache scaduta' % provider)
                 return stale
         logger.error('streamcorner: provider %s non disponibile' % provider)
     else:
@@ -710,16 +741,69 @@ def _et_to_epoch(text):
         return 0
 
 
+def _parse_site_time_ms(value):
+    """Converte i formati orari del sito (America/New_York) in epoch ms."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if re.search(r'\d{4}-\d{2}-\d{2}T', text):
+        try:
+            parsed = datetime.datetime.fromisoformat(
+                text.replace('Z', '+00:00'))
+            if parsed.tzinfo is None:
+                offset = -4 if _us_dst(parsed.year, parsed.month, parsed.day) else -5
+                parsed = parsed.replace(
+                    tzinfo=datetime.timezone(datetime.timedelta(hours=offset)))
+            return int(parsed.timestamp() * 1000)
+        except Exception:
+            return None
+    if not (re.search(r'\d{1,2}/\d{1,2}/\d{2,4}', text) or
+            re.search(r'\d{4}-\d{2}-\d{2}', text)):
+        return None
+    cleaned = re.sub(r'\s*ET$', '', text, flags=re.I).strip().upper()
+    for fmt in ('%m/%d/%y %I:%M%p', '%m/%d/%Y %I:%M%p',
+                '%Y-%m-%d %I:%M%p', '%m/%d/%y %I:%M %p',
+                '%Y-%m-%d %I:%M %p', '%Y-%m-%d %H:%M',
+                '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M',
+                '%Y-%m-%dT%H:%M:%S'):
+        try:
+            parsed = datetime.datetime.strptime(cleaned, fmt)
+            offset = -4 if _us_dst(parsed.year, parsed.month, parsed.day) else -5
+            parsed = parsed.replace(
+                tzinfo=datetime.timezone(datetime.timedelta(hours=offset)))
+            return int(parsed.timestamp() * 1000)
+        except Exception:
+            continue
+    return None
+
+
 def _event_start(entry):
     """Inizio evento in epoch, provando tutti i campi disponibili."""
-    for key in ('start_time', 'start_timestamp', 'timestamp'):
-        value = entry.get(key)
-        if value:
-            try:
-                return int(float(value))
-            except (TypeError, ValueError):
-                pass
-    text = (entry.get('time_utc') or entry.get('game_timestamp') or '').strip()
+    availability = entry.get('availability')
+    if not isinstance(availability, dict):
+        availability = {}
+    sportsdb = entry.get('sportsdb')
+    if not isinstance(sportsdb, dict):
+        sportsdb = {}
+    for value in (entry.get('display_start_time'), entry.get('start_timestamp'),
+                  entry.get('timestamp'), sportsdb.get('timestamp_unix'),
+                  availability.get('offerStartTs'),
+                  availability.get('customerPlayableDateTime'),
+                  availability.get('extendedOfferStartTs'),
+                  entry.get('start_time')):
+        if value in (None, ''):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 1e12:
+            number /= 1000.0
+        return int(number)
+    text = (entry.get('time_utc') or entry.get('timestamp_utc') or
+            entry.get('game_timestamp') or '').strip()
     if text:
         try:
             parsed = datetime.datetime.fromisoformat(
@@ -729,7 +813,13 @@ def _event_start(entry):
             return int(parsed.timestamp())
         except Exception:
             pass
-    return _et_to_epoch(entry.get('time_et') or entry.get('time'))
+    for value in (entry.get('time_et'), sportsdb.get('time_et'),
+                  entry.get('et_time'), entry.get('stream_start_time_formatted'),
+                  entry.get('game_timestamp'), entry.get('time')):
+        parsed_ms = _parse_site_time_ms(value)
+        if parsed_ms is not None:
+            return int(parsed_ms / 1000)
+    return 0
 
 
 def _event_end(entry):
@@ -827,13 +917,9 @@ def _extra_events():
     return result
 
 
-# Categorie che non sono eventi sportivi (canali 24/7 e simili).
-_NON_SPORT_CATEGORIES = (
-    '24/7 STREAMS', 'TV SHOWS', 'ENTERTAINMENT', 'MOVIES', 'NEWS', 'MUSIC')
-
-# Stessa finestra usata dal filtro LIVE della Home del sito: un evento e'
-# considerato in corso se iniziato da al massimo 3h30m (o se il testo dice
-# esplicitamente LIVE).
+# Stessa finestra usata da isItemLive() del sito: un evento e' considerato
+# in corso se l'inizio (numerico o ricavato dal testo ET) cade tra 60 secondi
+# fa e 3h30m fa, oppure se lo stato testuale/flags lo dichiara live.
 _HOME_LIVE_WINDOW = 12600
 _HOME_STATUS_RANK = {'live': 3, 'soon': 2, 'unknown': 1, 'ended': 0}
 
@@ -925,15 +1011,95 @@ def _home_list():
     return _HOME_CACHE['data'] or {}
 
 
-def _is_sport_entry(entry, provider):
-    """True se la categoria rappresenta un evento sportivo."""
-    category = (entry.get('category') or '').strip().upper()
-    if provider == 'nba' and not category:
-        # Il provider NBA non espone la categoria: sono tutte partite.
-        return True
-    if not category:
+def _site_number(value):
+    """Approssima Number() di JavaScript per i campi numerici del sito."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip() or '0')
+        except ValueError:
+            return None
+    return None
+
+
+def _site_is_live(entry, now=None):
+    """Porta isItemLive del sito: decide il filtro LIVE della Home."""
+    now_ms = int((time.time() if now is None else now) * 1000)
+    availability = entry.get('availability')
+    if not isinstance(availability, dict):
+        availability = {}
+
+    start_raw = None
+    for value in (entry.get('display_start_time'), entry.get('start_timestamp'),
+                  availability.get('offerStartTs'),
+                  availability.get('customerPlayableDateTime'),
+                  availability.get('extendedOfferStartTs')):
+        if value is not None:
+            start_raw = value
+            break
+    start_ms = _site_number(start_raw)
+    end_raw = (availability.get('offerEndTs')
+               if availability.get('offerEndTs') is not None
+               else availability.get('extendedOfferEndTs'))
+    end_ms = _site_number(end_raw)
+    duration_s = _site_number(entry.get('duration_seconds'))
+    duration_m = _site_number(entry.get('duration_minutes'))
+    if duration_s is not None:
+        duration = duration_s * 1000
+    elif duration_m is not None:
+        duration = duration_m * 60 * 1000
+    else:
+        duration = 0
+
+    if start_ms is not None:
+        if now_ms < start_ms - 60000:
+            return False
+        limit = end_ms if end_ms is not None else (
+            start_ms + duration if duration else None)
+        if limit and now_ms > limit:
+            return False
+        if limit and start_ms - 60000 <= now_ms <= limit:
+            return True
+
+    status = str(entry.get('game_status') or entry.get('status') or
+                 entry.get('time') or '').lower()
+    if 'final' in status or 'finished' in status:
         return False
-    return category not in _NON_SPORT_CATEGORIES
+    stage = str(entry.get('event_stage') or availability.get('offerStage') or
+                entry.get('airing_type') or '').lower()
+    live_words = ('qtr', 'quarter', 'half', 'live', 'in progress',
+                  'q1', 'q2', 'q3', 'q4', 'ot')
+    if (any(word in status for word in live_words) or status == 'in' or
+            stage == 'live' or entry.get('live') is True or
+            entry.get('is_live') is True or
+            entry.get('is_listing_live') is True or
+            entry.get('liveBadgeText') or entry.get('live_badge_text')):
+        return True
+
+    sportsdb = entry.get('sportsdb')
+    if not isinstance(sportsdb, dict):
+        sportsdb = {}
+    text = None
+    for value in (entry.get('stream_start_time_formatted'),
+                  entry.get('game_timestamp'), entry.get('time_et'),
+                  sportsdb.get('time_et'), entry.get('et_time'),
+                  entry.get('time')):
+        if value:
+            text = value
+            break
+    if isinstance(text, str):
+        if 'live' in text.lower():
+            return True
+        parsed_ms = _parse_site_time_ms(text)
+        if parsed_ms is not None:
+            diff = now_ms - parsed_ms
+            return -60000 <= diff <= _HOME_LIVE_WINDOW * 1000
+    return False
 
 
 def _home_status(entry, now=None):
@@ -941,44 +1107,19 @@ def _home_status(entry, now=None):
 
     'live', 'soon', 'ended' oppure 'unknown'.
     """
-    now = now or time.time()
-    start = _event_start(entry)
-    end = _event_end(entry)
-
-    if start:
-        if now < start - 60:
-            return 'soon'
-        if end and now > end:
-            return 'ended'
-        if end and now >= start - 60:
-            return 'live'
+    now = time.time() if now is None else now
+    if _site_is_live(entry, now):
+        return 'live'
 
     status = str(entry.get('game_status') or entry.get('status') or
-                 entry.get('time') or '').strip().lower()
+                 entry.get('time') or '').lower()
     if 'final' in status or 'finished' in status:
         return 'ended'
 
-    stage = str(entry.get('event_stage') or entry.get('airing_type')
-                or '').strip().lower()
-    live_words = ('qtr', 'quarter', 'half', 'live', 'in progress',
-                  'q1', 'q2', 'q3', 'q4', 'ot')
-    if (stage == 'live' or status == 'in' or
-            any(word in status for word in live_words)):
-        return 'live'
-    if (entry.get('live') is True or entry.get('is_live') is True or
-            entry.get('is_listing_live') is True):
-        return 'live'
-
-    text = str(entry.get('time_et') or entry.get('time') or '').strip()
-    if 'live' in text.lower():
-        return 'live'
-
+    start = _event_start(entry)
     if start:
-        diff = now - start
-        if diff < -60:
+        if now < start - 60:
             return 'soon'
-        if diff <= _HOME_LIVE_WINDOW:
-            return 'live'
         return 'ended'
     return 'unknown'
 
@@ -989,7 +1130,7 @@ def _home_event(entry, provider, now):
     if stream_id in (None, ''):
         return None
     stream_id = str(stream_id).strip()
-    if not stream_id or not _is_sport_entry(entry, provider):
+    if not stream_id:
         return None
     if _is_vip(entry):
         return None
@@ -1018,6 +1159,7 @@ def _home_event(entry, provider, now):
         'end_time': _event_end(entry),
         'time_et': entry.get('time_et') or entry.get('time') or '',
         'status': _home_status(entry, now),
+        'site_entry': entry,
         'sources': [{
             'provider': provider,
             'stream_id': stream_id,
@@ -1031,6 +1173,8 @@ def _merge_event(target, event):
     if (_HOME_STATUS_RANK.get(event.get('status'), 0) >
             _HOME_STATUS_RANK.get(target.get('status'), 0)):
         target['status'] = event.get('status')
+        if event.get('site_entry') is not None:
+            target['site_entry'] = event.get('site_entry')
     # Preferisci il nome piu' completo (es. "Calgary Flames" a "Flames").
     if len(event.get('name') or '') > len(target.get('name') or ''):
         target['name'] = event.get('name')
@@ -1051,7 +1195,7 @@ def _merge_event(target, event):
 
 
 def _home_events(include_ended=False):
-    """Eventi sportivi Home, arricchiti con le sorgenti della scheda Extra.
+    """Eventi Home (stesso filtro LIVE del sito), pronti per i menu.
 
     Gli eventi gia' finiti vengono scartati prima del merge: i menu usano solo
     live e in programma, e su hardware lento il confronto O(n^2) tra tutti gli
@@ -1125,41 +1269,27 @@ def _merge_extra_sources(events):
     return changed
 
 
-# Durata plausibile (secondi) usata quando il provider non fornisce end_time,
-# per non mostrare come "in diretta" eventi iniziati molte ore prima.
-_EVENT_DURATIONS = {
-    'soccer': 3 * 3600,
-    'basketball': 3 * 3600,
-    'ice hockey': 3 * 3600,
-    'football': 3 * 3600 + 30 * 60,
-    'baseball': 3 * 3600 + 30 * 60,
-    'snooker': 4 * 3600,
-    'tennis': 5 * 3600,
-    'cricket': 7 * 3600,
-    'golf': 7 * 3600,
-}
-_EVENT_DEFAULT_DURATION = 3 * 3600
-_EVENT_GRACE = 15 * 60
-
-
-def _event_duration(event):
-    category = (event.get('category') or '').strip().lower()
-    return _EVENT_DURATIONS.get(category, _EVENT_DEFAULT_DURATION)
-
-
 def _event_status(event):
     """'live', 'soon', 'unknown' oppure 'ended' se l'evento e' finito."""
     now = time.time()
+    site_entry = event.get('site_entry')
+    if isinstance(site_entry, dict):
+        return _home_status(site_entry, now)
+    stored = event.get('status')
+    if stored in ('live', 'soon', 'ended', 'unknown') and not event.get('start_time'):
+        return stored
     start = event.get('start_time') or 0
-    end = event.get('end_time') or 0
+    text = str(event.get('time_et') or '')
     if not start:
+        if 'live' in text.lower():
+            return 'live'
         return 'unknown'
-    if now < start - 900:
+    diff = now - start
+    if diff < -60:
         return 'soon'
-    limit = end if end else start + _event_duration(event)
-    if now > limit + _EVENT_GRACE:
-        return 'ended'
-    return 'live'
+    if diff <= _HOME_LIVE_WINDOW:
+        return 'live'
+    return 'ended'
 
 
 def _notify(message):
@@ -2118,7 +2248,7 @@ def _event_items(item, events, wanted, by_start=False):
 
 
 def eventi(item):
-    """Solo gli eventi sportivi in corso in questo momento."""
+    """Solo gli eventi in diretta in questo momento (filtro LIVE del sito)."""
     logger.debug()
     events = _home_events()
     if events is None:

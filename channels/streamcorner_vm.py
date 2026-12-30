@@ -411,11 +411,35 @@ def decode_body(fbody, types):
         elif op == 0x11:
             v, q = _uleb(fbody, q)
             v2, q = _uleb(fbody, q)
-            code.append((op, v))
+            code.append((op, v, v2))
         elif 0x28 <= op <= 0x3e:
             a, q = _uleb(fbody, q)
             o, q = _uleb(fbody, q)
             code.append((op, o))
+        elif op == 0xfc:
+            sub, q = _uleb(fbody, q)
+            if sub == 8:  # memory.init dataidx, memidx
+                a, q = _uleb(fbody, q)
+                q += 1
+                code.append((op, sub, a))
+            elif sub == 9:  # data.drop
+                a, q = _uleb(fbody, q)
+                code.append((op, sub, a))
+            elif sub == 10:  # memory.copy memidx, memidx
+                q += 2
+                code.append((op, sub))
+            elif sub == 11:  # memory.fill memidx
+                q += 1
+                code.append((op, sub))
+            elif sub in (12, 14):  # table.init / table.copy
+                a, q = _uleb(fbody, q)
+                b, q = _uleb(fbody, q)
+                code.append((op, sub, a, b))
+            elif sub in (13, 15, 16, 17):
+                a, q = _uleb(fbody, q)
+                code.append((op, sub, a))
+            else:
+                code.append((op, sub))
         elif op in (0x3f, 0x40):
             v, q = _uleb(fbody, q)
             code.append((op, v))
@@ -561,8 +585,21 @@ class Instance(object):
                 if i >= len(targets) - 1:
                     i = len(targets) - 1
                 pc, frames = self._branch(frames, targets[i], stack, pc)
+            elif op == 0x2c:  # i32.load8_s
+                v = mem[pop() + ins[1]]
+                push(v - 256 if v & 0x80 else v)
             elif op == 0x2d:  # i32.load8_u
                 push(mem[pop() + ins[1]])
+            elif op == 0x31:  # i32.load16_s
+                a = pop() + ins[1]
+                v = mem[a] | (mem[a + 1] << 8)
+                push(v - 65536 if v & 0x8000 else v)
+            elif op == 0x33:  # i32.load16_u
+                a = pop() + ins[1]
+                push(mem[a] | (mem[a + 1] << 8))
+            elif op == 0xc0:  # i32.extend8_s
+                v = pop() & 0xff
+                push((v - 256 if v & 0x80 else v) & M32)
             elif op == 0x36:  # i32.store
                 v = pop()
                 a = pop() + ins[1]
@@ -829,6 +866,22 @@ class Instance(object):
                 r = self.invoke(ins[1], cargs)
                 if rtypes:
                     push(r if r is not None else 0)
+            elif op == 0x11:  # call_indirect
+                table = self.table
+                ti = table[pop()]
+                ftypes = self.module.func_types
+                if ftypes[ti] != ins[1]:
+                    raise Trap('indirect call type mismatch')
+                params, rtypes = types[ins[1]]
+                cnt = len(params)
+                if cnt:
+                    cargs = stack[-cnt:]
+                    del stack[-cnt:]
+                else:
+                    cargs = []
+                r = self.invoke(ti, cargs)
+                if rtypes:
+                    push(r if r is not None else 0)
             elif op == 0x1a:  # drop
                 pop()
             elif op == 0x1b:  # select
@@ -846,6 +899,46 @@ class Instance(object):
                 r = self._grow_memory(pop())
                 mem = self.memory
                 push(r & M32)
+            elif op == 0xfc:  # prefisso: saturating trunc / bulk memory
+                sub = ins[1]
+                if sub in (0, 1, 2, 3, 4, 5, 6, 7):
+                    if sub < 4:
+                        v = _f32.unpack(_u32.pack(pop() & M32))[0]
+                        signed = (sub & 1) == 0
+                        bits = 32
+                    else:
+                        v = _f64.unpack(_u64.pack(pop() & M64))[0]
+                        signed = (sub & 1) == 0
+                        bits = 64
+                    if v != v:
+                        r = 0
+                    else:
+                        if bits == 32:
+                            lo, hi = (-0x80000000, 0x7fffffff) if signed else (0, 0xffffffff)
+                        else:
+                            lo, hi = (-0x8000000000000000, 0x7fffffffffffffff) if signed else (0, 0xffffffffffffffff)
+                        if v <= lo:
+                            r = lo
+                        elif v >= hi:
+                            r = hi
+                        else:
+                            r = int(v)
+                        r &= M32 if bits == 32 else M64
+                    push(r)
+                elif sub == 10:  # memory.copy
+                    cnt = pop()
+                    src = pop()
+                    dst = pop()
+                    if cnt:
+                        mem[dst:dst + cnt] = bytes(mem[src:src + cnt])
+                elif sub == 11:  # memory.fill
+                    cnt = pop()
+                    val = pop() & 0xff
+                    dst = pop()
+                    if cnt:
+                        mem[dst:dst + cnt] = bytes([val]) * cnt
+                else:
+                    raise Trap('unimplemented 0xfc subopcode %d' % sub)
             elif op == 0x00:  # unreachable
                 raise Trap('unreachable executed')
             elif op == 0x0f:  # return
