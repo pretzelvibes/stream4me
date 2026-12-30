@@ -17,9 +17,9 @@
 # della richiesta (token, iv interno, provider, bucket) piu' una costante
 # del sito; vedi _decode().
 #
-# Qui sotto replichiamo esattamente il transport del browser usando un
-# interprete WebAssembly MVP in Python puro (channels/streamcorner_vm.py) e il
-# blob corner.wasm incorporato nell'addon (channels/streamcorner_wasm.py).
+# Qui sotto replichiamo esattamente il transport del browser con AES-128-GCM
+# in Python puro (channels/streamcorner_aesgcm.py): molto piu' veloce
+# dell'interprete WebAssembly usato in precedenza.
 # ------------------------------------------------------------
 
 import base64
@@ -61,11 +61,9 @@ except Exception:
 from platformcode import logger
 
 try:
-    from channels import streamcorner_vm as _vm
-    from channels import streamcorner_wasm as _wasm
+    from channels import streamcorner_aesgcm as _aesgcm
 except Exception:
-    import streamcorner_vm as _vm
-    import streamcorner_wasm as _wasm
+    import streamcorner_aesgcm as _aesgcm
 
 host = support.config.get_channel_url().rstrip('/')
 
@@ -99,10 +97,16 @@ _MAGIC = binascii.unhexlify('53430203')       # "SC\x02\x03"
 _REQ_TAG = binascii.unhexlify('8d32ae25')
 _RESP_TAG = binascii.unhexlify('53e782a5')
 
-# Export del corner.wasm corrente (vedi channels/streamcorner_wasm.py).
-_WASM_ALLOC = 'afd8d47f7df9c3a'
-_WASM_FREE = 'afb14ba00a535de'
-_WASM_MAIN = 'aa2d0d931cc863c'
+# Chiavi AES-128-GCM incorporate nel WASM del sito (indice = flag1) e sale
+# fisso anteposto all'AAD (32 byte + flag + chiave/contesto). Il WASM le
+# rigenera a ogni chiamata; qui sono costanti del protocollo corrente.
+_GCM_KEYS = (
+    binascii.unhexlify('c973ec62ab17005baf95388b4876a29b'),
+    binascii.unhexlify('1c0408dac2ca82c6f62e82aacfaff4fc'),
+)
+_GCM_AAD_SALT = binascii.unhexlify(
+    'a27b15a76b603f9db4ad3380af21c6f5'
+    '0850b675881eee980be7231784cfc6c2')
 
 # Host noti: usati solo se il sito non ne pubblica di nuovi.
 _FALLBACK_HOSTS = [
@@ -217,58 +221,29 @@ _HOME_PROVIDERS = ('admin', 'nfl', 'nba', 'alpha', 'beta', 'charlie', '001')
 
 
 # ============================================================
-# WebAssembly / crittografia
+# Crittografia (AES-128-GCM)
 # ============================================================
 
-_FRAME = {'inst': None}
-_FRAME_LOCK = threading.Lock()
-
-
-def _instance():
-    if _FRAME['inst'] is None:
-        raw = base64.b64decode(_wasm.WASM_B64)
-        module = _vm.Module(raw)
-        inst = _vm.Instance(module, {('env', 'emscripten_notify_memory_growth'): lambda n: None})
-        try:
-            inst.call_export('_initialize')
-        except Exception as exc:
-            logger.error('streamcorner: _initialize wasm: %s' % exc)
-        _FRAME['inst'] = inst
-    return _FRAME['inst']
-
-
 def _crypt(nonce, key, payload, flag1=0, flag2=0):
-    """Wrapper WASM del sito.
+    """Wrapper del crypt WASM del sito, ora in AES-128-GCM puro Python.
 
-    Layout del buffer d'ingresso: nonce(12) + 12 byte nulli + key(32) +
-    payload. (flag1, flag2) = (0, 0) cifra il payload della richiesta,
-    (1, 1) decifra il payload della risposta. Con flag2=0 l'uscita e' piu'
-    lunga di 16 byte, con flag2=1 piu' corta di 16.
+    (flag1, flag2) = (0, 0) cifra il payload della richiesta,
+    (1, 1) decifra il payload della risposta. flag1 sceglie la chiave fissa
+    (0 richieste, 1 risposte); con flag2=0 l'uscita e' tag(16)+ciphertext,
+    con flag2=1 l'ingresso e' tag(16)+ciphertext e l'uscita il plaintext.
     """
-    with _FRAME_LOCK:
-        inst = _instance()
-        buf = nonce + (b'\x00' * 12) + key + payload
-        alloc = len(buf)
-        out_len = max(1, len(payload) + (-16 if flag2 else 32))
-        in_ptr = inst.call_export(_WASM_ALLOC, alloc)
-        out_ptr = inst.call_export(_WASM_ALLOC, out_len)
-        try:
-            mem = inst.memory
-            mem[in_ptr:in_ptr + len(buf)] = buf
-            ret = inst.call_export(_WASM_MAIN, in_ptr, alloc, out_ptr,
-                                   out_len, flag1, flag2)
-            if ret >= 1 << 31:
-                ret -= 1 << 32
-            if ret < 0 or ret > out_len:
-                logger.error('streamcorner: wasm crypt ha restituito %s' % ret)
-                return b''
-            return bytes(mem[out_ptr:out_ptr + ret])
-        finally:
-            try:
-                inst.call_export(_WASM_FREE, in_ptr, alloc)
-                inst.call_export(_WASM_FREE, out_ptr, out_len)
-            except Exception:
-                pass
+    if flag1 not in (0, 1) or flag2 not in (0, 1) or len(nonce) != 12:
+        return b''
+    key = bytes(key)
+    aad = _GCM_AAD_SALT + bytes((flag1,)) + key
+    gcm_key = _GCM_KEYS[flag1]
+    if flag2 == 0:
+        return _aesgcm.encrypt(gcm_key, nonce, aad, payload)
+    result = _aesgcm.decrypt(gcm_key, nonce, aad, payload)
+    if result is None:
+        logger.error('streamcorner: crittografia non valida')
+        return b''
+    return result
 
 
 def _rotl(value, bits):
