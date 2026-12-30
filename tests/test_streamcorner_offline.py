@@ -14,6 +14,7 @@ import tempfile
 import time
 import types
 import unittest
+import zlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
@@ -115,6 +116,53 @@ CAPTURE_FIXTURES = {
         'count': 1,
         'first_name': 'NFL Network',
     },
+}
+
+
+# WebP SHALP01 minimale (4 pacchetti TS da 188 byte) costruito con la stessa
+# chiave/keystream del segmento reale seg0.bin di edgestream3.pro.
+SHALP_WEBP_B64 = (
+    'UklGRkgDAABXRUJQVlA4WAoAAAAQAAAAAAAAAAAAQUxQSBgDAAAAy9aZLbHylFRuBon7g/ZmoZyZ'
+    'lr+nImfXPCdMTpZs6q1HmxBEU3YCNdBbpG/ycYYOqm2n2+9kNoe3Xue9mf8RW5p9Mp0fLpvdDIxgF'
+    'IAMnAqGaWJu35wYXTPMrBdfaDTpvhzeDkmwyH77tomWLg0K3A10KJzeI8mbxNEfuGFVQE3GgA5ho'
+    'ddAYQzrSzAYfYaxSgrru/kyOsdcoNb5QaOYesd16BqYZX34ZcS8w2lmJZASHpj8p65I7DW33mTTsS'
+    'qWbcFaAeieVVOrAc95Ugpu10wSDPbiqvjDs8ozMcoj9LKiNE9/q6us0qG3ka2YHpyMqQ+g956lvq75'
+    'IcZ4+4qafX7Z78ifyCDCX4mrZVX3KQ/HgSa2mpyACH8puu3vAzlvO+/jh8bOUOcUTJXiwIAcQ7SBP'
+    'NbTuffCuWL6RmhzadMWphqbUtVboXQWXuR4Zxwb3hcP0ojujpZsjdsuDj+oJ9LnCbKD0xPjQHc0BsB'
+    'xmx7Cus+EkHbRLCms9tdAYUCbLecg+Xc8GMCLAifD9VhdtW7c4ewqIXBB7694xWSPZRD8ESi5Bvg2'
+    'vNPhhBLcPnXr2uMjup0bi/f4gWHwY/vKZ362pOQ1voNg2vgx7GvlrdK2Uiyb0cw899sIScR2NoJXO'
+    'JjKXazXADoP5bKG2nMPLivNdRIl52f2iRVO8L9nJDvpNezP76YH49bQGQBR+lyGPmMVA7Qq45M9eH'
+    'LDQYbHn2fC8WnUpZ1NBOXiH7ShTCa+hYEewRwQODOniivhd6NUz6OpvmpR0vzg4j+3rI65zKv5Eqn'
+    'F4RfNEUuoBks8JfbHqeS4mMkpA7rqXo4gF9+acjIqDZSVN0WRlGal/kSFSgjf1cxrS8tH4OY9Rqt5'
+    'G5RBK1kAnw5Rl451txstxbyt4jIup4fm1e9WJcMrmmEuVoKJvrNfyFnr3fv3g31fYcRSKzQjYx0kV'
+    'V/EzjTDMBsZi89Q7WOze3BlXarysOoiGcTehHqdb1NDv4lRbMPuB5uAmSAE1mfkLFLRvEapIGsR1L'
+    '5fYIIKyihCN6dVufwLkQAAAAAAAABWUDggCgAAAAAAAAAAAAAAAAA='
+)
+SHALP_WEBP_SHA256 = '8fe7f79e48727920440ffae5f32d983fa344f42af5127dd2d8dd9b85ea2ef625'
+
+PLAY2_EMBED = (
+    'https://play2.gomoon.live.getsugatensho.sbs/mpegts?p='
+    'szo2thdymgqzhetsk5mvc2lcscaibfc5m5oy5d4nubwgs5ssmjmjvjeymvsvytl6kvvgvduprwqjy'
+    '6fjmjqvnf2pjvlizc26l2akfi5jr2vkdd3jpfquxe44ucuzo2tjljt2q55esgqlvhuntso3syddj6j'
+    'jrgstkvlgreutvvozq'
+)
+PLAY2_FLV = 'https://stream-cdn-iad3.vaughnsoft.net:443/play/live_crab.flv'
+
+CDN_INDEX_SAMPLE = {
+    'schema_version': 1,
+    'stream_id': '89ec8e1f21fbe82e684e27ebccb77b1f',
+    'epoch': '1798289427',
+    'target_duration': 4,
+    'segments': [
+        {'id': '10.ts', 'sn': 10, 'cc': 0, 'duration': 4,
+         'pts': 1000, 'url': 'https://cdn.example/a.image?sig=1'},
+        {'id': '11.ts', 'sn': 11, 'cc': 0, 'duration': 3.5,
+         'pts': 5000, 'url': 'https://cdn.example/b.image?sig=2'},
+        {'id': 'skip.ts', 'sn': 12, 'cc': 1, 'duration': 4,
+         'pts': None, 'url': 'https://cdn.example/skip.image'},
+        {'id': '13.ts', 'sn': 13, 'cc': 1, 'duration': 4.004,
+         'pts': 9000, 'url': 'https://cdn.example/c.image?sig=3'},
+    ],
 }
 
 
@@ -235,6 +283,151 @@ class StreamCornerOfflineTest(unittest.TestCase):
             self.assertIsNone(sc._provider('nfl'))
         finally:
             sc._CACHE_DIR['path'], sc._FAIL_CACHE['ts'], sc._build_body = saved
+
+    def test_shalp_webp_decoder(self):
+        raw = base64.b64decode(SHALP_WEBP_B64)
+        decoded = sc.pngsegment.decode_segment(raw)
+        self.assertEqual(len(decoded), 752)
+        self.assertEqual(decoded[0], 0x47)
+        self.assertEqual(zlib.crc32(decoded) & 0xffffffff, 0x7b5bdda7)
+        self.assertEqual(hashlib.sha256(decoded).hexdigest(), SHALP_WEBP_SHA256)
+
+        # Un CRC errato non deve produrre spazzatura: si restituisce l'originale.
+        broken = bytearray(raw)
+        broken[-30] ^= 0xff
+        self.assertEqual(sc.pngsegment.decode_segment(bytes(broken)),
+                         bytes(broken))
+
+    def test_cdn_index_playlist_builder(self):
+        text = sc._cdn_playlist_from_index(json.dumps(CDN_INDEX_SAMPLE))
+        lines = text.splitlines()
+        self.assertEqual(lines[:5], [
+            '#EXTM3U',
+            '#EXT-X-VERSION:3',
+            '#EXT-X-TARGETDURATION:4',
+            '#EXT-X-MEDIA-SEQUENCE:10',
+            '#EXT-X-DISCONTINUITY-SEQUENCE:0',
+        ])
+        self.assertIn('#EXTINF:3.5,', lines)
+        self.assertIn('#EXT-X-DISCONTINUITY', lines)
+        self.assertNotIn('https://cdn.example/skip.image', text)
+        urls = sc.hlsplaylist.segments(text, 'https://edgestream3.pro/index.json')
+        self.assertEqual(urls, [
+            'https://cdn.example/a.image?sig=1',
+            'https://cdn.example/b.image?sig=2',
+            'https://cdn.example/c.image?sig=3',
+        ])
+
+    def test_supported_and_blocked_embed_hosts(self):
+        self.assertTrue(sc._source_supported(
+            {'embed_url': 'https://streamec.st/embed/ch65.php'}))
+        self.assertTrue(sc._source_supported(
+            {'embed_url': 'https://edgestream3.pro/sh/access/x.json'}))
+        self.assertTrue(sc._source_supported({'embed_url': PLAY2_EMBED}))
+        self.assertFalse(sc._source_supported(
+            {'embed_url': 'https://amazon.com.getsugatensho.sbs/amzn.html'}))
+        self.assertFalse(sc._source_supported(
+            {'embed_url': 'https://sportsembed.getsugatensho.sbs/x'}))
+        self.assertFalse(sc._source_supported(
+            {'embed_url': 'https://taifood-blog.asia/embed/1'}))
+        self.assertFalse(sc._source_supported(
+            {'embed_url': 'https://104game.click/embed/1'}))
+
+        streams = sc._streams([{'embed_url': PLAY2_EMBED}])
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0]['url'], PLAY2_FLV)
+        self.assertEqual(streams[0]['embed'], PLAY2_EMBED)
+        streams = sc._streams([
+            {'embed_url': 'https://streamec.st/embed/ch65.php'}])
+        self.assertEqual(len(streams), 1)
+        self.assertEqual(streams[0]['url'],
+                         'https://streamec.st/embed/ch65.php')
+
+    def test_play2_token_resolves_without_fetch(self):
+        config = sc._decode_token(PLAY2_EMBED.split('p=', 1)[1])
+        self.assertEqual(config.get('stream_url'), PLAY2_FLV)
+
+        def _fail(*args, **kwargs):
+            raise AssertionError('non deve scaricare la pagina play2')
+
+        saved = sc._fetch_text
+        sc._fetch_text = _fail
+        try:
+            resolved = sc._resolve_embed(PLAY2_EMBED)
+        finally:
+            sc._fetch_text = saved
+        self.assertIsNotNone(resolved)
+        media, referer, origin = resolved
+        self.assertEqual(media, PLAY2_FLV)
+        self.assertEqual(origin,
+                         'https://play2.gomoon.live.getsugatensho.sbs')
+        self.assertIn('play2.gomoon.live.getsugatensho.sbs', referer)
+
+    def test_edgestream_embed_resolves_to_cdn_index(self):
+        cdn_url = ('https://edgestream3.pro/sh/access/token/cdn/hls/'
+                   'mlkijfezag65.json')
+        page = ('<html><script src="cdn-delivery.js"></script>'
+                'const cdnUrl = "%s";'
+                'new CdnDelivery({edgeUrl: "https://edgestream3.pro/x.m3u8",'
+                ' cdnUrl});</script></html>' % cdn_url)
+
+        def fake_fetch(url, referer, timeout=15):
+            if url.startswith('https://streamec.st/'):
+                return '<iframe src="//embedcenter.st/embed/ch65.php"></iframe>'
+            if url.endswith('/embed/ch65.php'):
+                return ('<iframe src="//embedcenter.st/embed/'
+                        'hls_co.php?stream=mlkijfezag65"></iframe>')
+            if 'hls_co.php' in url:
+                return page
+            return ''
+
+        saved = sc._fetch_text
+        sc._fetch_text = fake_fetch
+        try:
+            resolved = sc._resolve_embed(
+                'https://streamec.st/embed/ch65.php')
+        finally:
+            sc._fetch_text = saved
+        self.assertIsNotNone(resolved)
+        media, referer, origin = resolved
+        self.assertEqual(media, cdn_url)
+        self.assertEqual(origin, 'https://embedcenter.st')
+        self.assertEqual(referer, 'https://embedcenter.st/')
+
+    def test_cdn_proxy_playlist_cache(self):
+        class _Response(object):
+            content = json.dumps(CDN_INDEX_SAMPLE).encode('utf-8')
+            text = content.decode('utf-8')
+            url = ('https://edgestream3.pro/sh/access/token/cdn/hls/'
+                   'mlkijfezag65.json')
+
+            def raise_for_status(self):
+                pass
+
+        saved_proxy = dict(sc._PROXY)
+        saved_playlist = dict(sc._PLAYLIST)
+        saved_get = sc._http_get
+        sc._http_get = lambda *a, **k: _Response()
+        sc._PROXY.update({
+            'media_url': '',
+            'cdn_url': _Response.url,
+            'referer': 'https://embedcenter.st/',
+        })
+        sc._PLAYLIST.update({'text': '', 'base': '', 'fetched': 0.0})
+        sc._DURATIONS.clear()
+        try:
+            text, base = sc._proxy_fetch_playlist(force=True)
+            self.assertEqual(base, _Response.url)
+            self.assertIn('#EXT-X-MEDIA-SEQUENCE:10', text)
+            self.assertEqual(sc._DURATIONS.get(
+                'https://cdn.example/c.image?sig=3'), 4.004)
+        finally:
+            sc._http_get = saved_get
+            sc._PROXY.clear()
+            sc._PROXY.update(saved_proxy)
+            sc._PLAYLIST.clear()
+            sc._PLAYLIST.update(saved_playlist)
+            sc._DURATIONS.clear()
 
 
 if __name__ == '__main__':

@@ -1378,11 +1378,18 @@ def _playable(url):
 # getsugatensho.sbs copre anche i wrapper amazon.com.* e sportsembed.*, che
 # espongono un token verso manifest DASH quasi sempre protetti (cenc/DRM);
 # pandecocogaming.sbs usa lo stesso schema (token -> DASH cenc).
+# L'host play2.gomoon.live.getsugatensho.sbs e' un'eccezione: il suo token ?p=
+# si decodifica in Python e punta a un FLV diretto (vedi _SUPPORTED_EMBED_HOSTS).
 _JS_ONLY_EMBED_HOSTS = (
     'getsugatensho.sbs',
     'pandecocogaming.sbs',
     'taifood-blog.asia',
     'cinevid.sbs',
+)
+
+# Embed dentro domini altrimenti bloccati che questo canale sa risolvere.
+_SUPPORTED_EMBED_HOSTS = (
+    'play2.gomoon.live.getsugatensho.sbs',
 )
 
 # HLS "mimetizzato" in immagini (segmenti .png/.webp): ora supportato dal
@@ -1391,15 +1398,13 @@ _JS_ONLY_EMBED_HOSTS = (
 _IMAGE_HLS_HOSTS = ()
 
 # Embed che non portano a un flusso riproducibile: 104game non espone alcun
-# media, streamec risolve verso edgestream3.pro che risponde 403 a ogni
-# richiesta, streambetter mostra una pagina vuota senza player. candyshop/
-# embedme non sono piu' qui: il 403 era causato dal token di scadenza
-# (\u0026e=...) perso in fase di parsing, ora gestito da _decode_js_escapes().
-# Se edgestream3 torna disponibile basta togliere l'host da questa lista.
+# media, streambetter mostra una pagina vuota senza player. candyshop/embedme
+# non sono piu' qui: il 403 era causato dal token di scadenza (\u0026e=...)
+# perso in fase di parsing, ora gestito da _decode_js_escapes().
+# streamec.st/edgestream3.pro non sono piu' qui: il loro indice JSON e i
+# segmenti WebP SHALP01 vengono serviti dal proxy locale.
 _CDN_BLOCKED_HOSTS = (
     '104game.click',
-    'streamec.st',
-    'edgestream3.pro',
     'streambetter.cyou',
 )
 
@@ -1415,6 +1420,13 @@ def _host_in(url, hosts):
     return any(host == bad or host.endswith('.' + bad) for bad in hosts)
 
 
+def _host_blocked(url, hosts):
+    """True se l'host e' bloccato, salvo le eccezioni supportate."""
+    if _host_in(url, _SUPPORTED_EMBED_HOSTS):
+        return False
+    return _host_in(url, hosts)
+
+
 def _source_supported(stream):
     """True se la sorgente evento e' riproducibile con questo addon.
 
@@ -1427,11 +1439,11 @@ def _source_supported(stream):
     embed = (stream.get('embed_url') or '').strip()
     if not embed:
         return False
-    if _host_in(embed, _JS_ONLY_EMBED_HOSTS):
+    if _host_blocked(embed, _JS_ONLY_EMBED_HOSTS):
         return False
     if _host_in(embed, _IMAGE_HLS_HOSTS):
         return False
-    if _host_in(embed, _CDN_BLOCKED_HOSTS):
+    if _host_blocked(embed, _CDN_BLOCKED_HOSTS):
         return False
     path = embed.split('?')[0].lower()
     if path.endswith('.mpd'):
@@ -1564,9 +1576,9 @@ def _streams(data, include_drm=None):
 
         if not url or not _is_url(url):
             continue
-        if (_host_in(url, _UNSUPPORTED_EMBED_HOSTS) or
-                _host_in(raw_url, _UNSUPPORTED_EMBED_HOSTS)):
-            # Player solo-JS, HLS di immagini o CDN che risponde 403.
+        if (_host_blocked(url, _UNSUPPORTED_EMBED_HOSTS) or
+                _host_blocked(raw_url, _UNSUPPORTED_EMBED_HOSTS)):
+            # Player solo-JS, HLS di immagini o CDN non supportati.
             continue
         is_dash = '.mpd' in url.lower().split('?')[0]
         drm = bool(keys) or not _playable(url)
@@ -1760,6 +1772,37 @@ def _find_media_in_html(html, base_url):
     return ''
 
 
+_CDN_INDEX_RE = re.compile(r'\bcdnUrl\s*[:=]\s*["\']([^"\']+)["\']')
+
+
+def _find_cdn_index(html, base_url):
+    """Indice JSON di edgestream3.pro (pagina con player CdnDelivery).
+
+    La playlist .m3u8 scritta nell'HTML non e' scaricabile direttamente:
+    il player costruisce la finestra live dall'indice cdnUrl e poi decodifica
+    i segmenti WebP SHALP01. Restituiamo quindi l'URL dell'indice JSON.
+    """
+    if not html or 'CdnDelivery' not in html:
+        return ''
+    match = _CDN_INDEX_RE.search(_decode_js_escapes(html))
+    if not match:
+        return ''
+    candidate = urljoin(base_url, match.group(1).strip())
+    if not candidate.startswith(('http://', 'https://')):
+        return ''
+    if not urlparse(candidate).path.lower().endswith('.json'):
+        return ''
+    return candidate
+
+
+def _is_cdn_index_url(url):
+    try:
+        path = urlparse(url).path.lower()
+    except Exception:
+        path = (url or '').split('?')[0].lower()
+    return path.endswith('.json')
+
+
 def _is_png_playlist(media_url, referer):
     """True se l'HLS e' "mimetizzato" in immagini (segmenti .png/.image).
 
@@ -1805,6 +1848,16 @@ def _resolve_embed(url, depth=0, seen=None, referer=None):
     origin = _origin(url)
     page_referer = referer or (origin + '/')
 
+    # 0) Embed con token ?p= (play2.gomoon.live.getsugatensho.sbs): il
+    #    flusso e' gia' nel token decodificato, senza bisogno del browser.
+    token = _embed_token(url)
+    if token:
+        config = _decode_token(token)
+        if isinstance(config, dict):
+            stream_url = (config.get('stream_url') or '').strip()
+            if stream_url and _is_url(stream_url):
+                return stream_url, page_referer, origin
+
     # 1) L'URL contiene gia' il flusso come parametro (es. ?url=<m3u8>).
     query = parse_qs(urlparse(url).query)
     for key in ('url', 'liveUrl', 'src', 'stream'):
@@ -1824,6 +1877,11 @@ def _resolve_embed(url, depth=0, seen=None, referer=None):
     media = _decode_playback_url(html)
     if media:
         return media, origin + '/', origin
+
+    # 2b) Indice JSON edgestream3.pro (pagina embedcenter.st con CdnDelivery).
+    cdn_index = _find_cdn_index(html, url)
+    if cdn_index:
+        return cdn_index, origin + '/', origin
 
     # 3) Flusso gia' presente nella pagina (player-options, source:, ecc.).
     media = _find_media_in_html(html, url)
@@ -1856,6 +1914,7 @@ def _resolve_embed(url, depth=0, seen=None, referer=None):
 _PROXY_LOCK = threading.Lock()
 _PROXY = {
     'media_url': '',
+    'cdn_url': '',
     'referer': '',
 }
 
@@ -1902,6 +1961,91 @@ def _playlist_segments(text, base_url):
     return hlsplaylist.segments(text, base_url)
 
 
+def _format_duration(value):
+    if float(value).is_integer():
+        return str(int(value))
+    return ('%.6f' % value).rstrip('0').rstrip('.')
+
+
+def _cdn_playlist_from_index(raw):
+    """Costruisce la playlist HLS live dall'indice JSON di edgestream3.pro.
+
+    Il player ufficiale non scarica la .m3u8 (403): compone la finestra con i
+    campi sn/cc/duration/id dell'indice cdnUrl. Qui usiamo direttamente gli
+    URL dei segmenti WebP SHALP01, che il proxy scarica e decodifica in TS.
+    """
+    try:
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode('utf-8', 'replace')
+        data = json.loads(raw)
+    except Exception as exc:
+        raise IOError('indice CDN non valido: %s' % exc)
+    if not isinstance(data, dict) or data.get('schema_version') != 1:
+        raise IOError('indice CDN: schema non supportato')
+    target = data.get('target_duration')
+    if (isinstance(target, bool) or not isinstance(target, int)
+            or not 1 <= target <= 30):
+        raise IOError('indice CDN: target_duration non valido')
+    segments = data.get('segments')
+    if not isinstance(segments, list) or not segments or len(segments) > 128:
+        raise IOError('indice CDN: lista segmenti non valida')
+
+    entries = []
+    seen = set()
+    for entry in segments:
+        if not isinstance(entry, dict):
+            raise IOError('indice CDN: segmento non valido')
+        ident = entry.get('id')
+        duration = entry.get('duration')
+        sn = entry.get('sn')
+        cc = entry.get('cc')
+        pts = entry.get('pts')
+        if (not isinstance(ident, str) or not ident or len(ident) > 768
+                or isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not 0 < duration <= 30
+                or isinstance(sn, bool) or not isinstance(sn, int) or sn < 0
+                or isinstance(cc, bool) or not isinstance(cc, int) or cc < 0):
+            raise IOError('indice CDN: metadati segmento non validi')
+        if pts is None:
+            continue
+        if (isinstance(pts, bool) or not isinstance(pts, int)
+                or pts < 0 or ident in seen):
+            raise IOError('indice CDN: identita segmento non valida')
+        url = entry.get('url')
+        if not isinstance(url, str):
+            raise IOError('indice CDN: URL segmento mancante')
+        parsed = urlparse(url)
+        if parsed.scheme != 'https' or not parsed.netloc:
+            raise IOError('indice CDN: URL segmento non supportato')
+        seen.add(ident)
+        entries.append({
+            'url': url,
+            'duration': duration,
+            'sn': sn,
+            'cc': cc,
+        })
+
+    if not entries:
+        raise IOError('indice CDN: nessun segmento utilizzabile')
+
+    lines = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXT-X-TARGETDURATION:%d' % target,
+        '#EXT-X-MEDIA-SEQUENCE:%d' % entries[0]['sn'],
+        '#EXT-X-DISCONTINUITY-SEQUENCE:%d' % entries[0]['cc'],
+    ]
+    previous_cc = None
+    for entry in entries:
+        if previous_cc is not None and entry['cc'] != previous_cc:
+            lines.append('#EXT-X-DISCONTINUITY')
+        previous_cc = entry['cc']
+        lines.append('#EXTINF:%s,' % _format_duration(entry['duration']))
+        lines.append(entry['url'])
+    return '\n'.join(lines) + '\n'
+
+
 def _proxy_fetch_playlist(force=False):
     """Legge la playlist con il Referer corretto (cache brevissima)."""
     now = time.time()
@@ -1909,19 +2053,29 @@ def _proxy_fetch_playlist(force=False):
         if (not force and _PLAYLIST['text']
                 and now - _PLAYLIST['fetched'] < _PLAYLIST_TTL):
             return _PLAYLIST['text'], _PLAYLIST['base']
+        cdn_url = _PROXY.get('cdn_url') or ''
         media_url = _PROXY.get('media_url') or ''
         referer = _PROXY.get('referer') or ''
 
-    if not media_url:
+    if not cdn_url and not media_url:
         raise IOError('playlist non impostata')
 
     try:
-        response = _http_get(media_url, referer=referer, timeout=(4, 10))
-        response.raise_for_status()
-        text = response.text or ''
-        if not hlsplaylist.is_playlist(text):
-            raise IOError('risposta non HLS')
-        base = response.url or media_url
+        if cdn_url:
+            response = _http_get(cdn_url, referer=referer, timeout=(4, 10))
+            response.raise_for_status()
+            raw = response.content or b''
+            if len(raw) > 524288:
+                raise IOError('indice CDN troppo grande')
+            text = _cdn_playlist_from_index(raw)
+            base = response.url or cdn_url
+        else:
+            response = _http_get(media_url, referer=referer, timeout=(4, 10))
+            response.raise_for_status()
+            text = response.text or ''
+            if not hlsplaylist.is_playlist(text):
+                raise IOError('risposta non HLS')
+            base = response.url or media_url
     except Exception:
         # Un errore transitorio non deve interrompere la riproduzione: se
         # abbiamo una finestra recente continuiamo a servirla, il player
@@ -2029,7 +2183,7 @@ class _StreamCornerBackend(object):
 _proxy = hlsproxy.Proxy('streamcorner', _StreamCornerBackend())
 
 
-def _start_image_proxy(media_url, referer, origin):
+def _start_image_proxy(media_url, referer, origin, cdn=False):
     """Avvia il proxy locale e restituisce l'URL della playlist, o None."""
     global _WINDOW
 
@@ -2038,7 +2192,12 @@ def _start_image_proxy(media_url, referer, origin):
     bandwidth.start_session('streamcorner', announce=True)
 
     with _PROXY_LOCK:
-        _PROXY['media_url'] = media_url
+        if cdn:
+            _PROXY['media_url'] = ''
+            _PROXY['cdn_url'] = media_url
+        else:
+            _PROXY['media_url'] = media_url
+            _PROXY['cdn_url'] = ''
         _PROXY['referer'] = referer or (origin + '/')
 
         with _PLAYLIST_LOCK:
@@ -2051,7 +2210,7 @@ def _start_image_proxy(media_url, referer, origin):
         _segments.clear()
 
         port, sid = _proxy.start()
-        logger.info('streamcorner: decodifica PNG con %s'
+        logger.info('streamcorner: decodifica PNG/WebP con %s'
                     % pngsegment.backend())
 
     # Valida subito la playlist e prepara i primi segmenti: se il CDN non
@@ -2437,6 +2596,28 @@ def event_sources(item):
     return itemlist
 
 
+def _play_proxy_stream(item, local_url, referer, origin):
+    headers = {
+        'User-Agent': UA,
+        'Referer': referer or origin + '/',
+        'Origin': origin,
+    }
+    play_item = item.clone(
+        url=local_url,
+        action='play',
+        server='directo',
+        manifest='hls',
+        extra_headers=headers,
+        referer=referer or origin + '/',
+        origin=origin,
+        resolved=True,
+        live=True,
+    )
+    return support.server(play_item, itemlist=[play_item],
+                          Download=False, Videolibrary=False,
+                          CheckLinks=False)
+
+
 def event_play(item):
     logger.debug()
     embed = getattr(item, 'videourl', '') or item.url
@@ -2456,34 +2637,18 @@ def event_play(item):
         _notify('Sorgente disponibile solo in DRM')
         return []
 
-    if _is_png_playlist(media, referer):
-        # Segmenti PNG/WebP: il player non li capisce, li serve il proxy
-        # locale che li decodifica in MPEG-TS.
-        local_url = _start_image_proxy(media, referer, origin)
+    cdn_index = _is_cdn_index_url(media)
+    if cdn_index or _is_png_playlist(media, referer):
+        # Segmenti PNG/WebP (o indice JSON edgestream3): il player non li
+        # capisce, li serve il proxy locale che li decodifica in MPEG-TS.
+        local_url = _start_image_proxy(media, referer, origin, cdn=cdn_index)
         if not local_url:
             _notify('Sorgente non raggiungibile')
             return []
-        headers = {
-            'User-Agent': UA,
-            'Referer': referer or origin + '/',
-            'Origin': origin,
-        }
-        play_item = item.clone(
-            url=local_url,
-            action='play',
-            server='directo',
-            manifest='hls',
-            extra_headers=headers,
-            referer=referer or origin + '/',
-            origin=origin,
-            resolved=True,
-            live=True,
-        )
-        return support.server(play_item, itemlist=[play_item],
-                              Download=False, Videolibrary=False,
-                              CheckLinks=False)
+        return _play_proxy_stream(item, local_url, referer, origin)
 
-    if not _media_ok(media, referer):
+    # Un FLV live non termina mai: _media_ok scaricherebbe il corpo infinito.
+    if not clean.endswith('.flv') and not _media_ok(media, referer):
         _notify('Sorgente non raggiungibile')
         return []
 
@@ -2582,7 +2747,8 @@ def findvideos(item):
             except Exception:
                 pass
             return []
-    elif clean.endswith('.mp4') or clean.endswith('.ts'):
+    elif (clean.endswith('.mp4') or clean.endswith('.ts')
+          or clean.endswith('.flv')):
         play_item = item.clone(
             url=url,
             action='play',
