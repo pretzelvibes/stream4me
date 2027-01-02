@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -96,6 +97,7 @@ config.get_setting = lambda name, *a, **k: (
     1 if name == 'info_language' else (False if name == 'debug' else ''))
 
 import channels.streamcorner as sc  # noqa: E402
+import channels.timstreams as ts  # noqa: E402
 
 
 # Frame di richiesta generato dal worker con:
@@ -297,6 +299,63 @@ class StreamCornerOfflineTest(unittest.TestCase):
         broken[-30] ^= 0xff
         self.assertEqual(sc.pngsegment.decode_segment(bytes(broken)),
                          bytes(broken))
+
+    def test_png_with_appended_ts_decoder(self):
+        def chunk(kind, payload):
+            crc = zlib.crc32(kind + payload) & 0xffffffff
+            return (struct.pack('>I', len(payload)) + kind + payload +
+                    struct.pack('>I', crc))
+
+        ihdr = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
+        scanline = b'\x00' + b'\x00' * 4
+        header = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) +
+                  chunk(b'IDAT', zlib.compress(scanline)))
+        packets = b''.join(
+            b'\x47' + bytes([index]) * 187 for index in range(6))
+        iend = chunk(b'IEND', b'')
+        # PNG 1x1 fittizio: il TS e' accodato dopo i chunk e prima di IEND.
+        raw = header + packets + iend
+        decoded = sc.pngsegment.decode_segment(raw)
+        self.assertEqual(decoded, packets)
+
+    def test_timstreams_stale_limit_and_update(self):
+        with ts._LIVE_LOCK:
+            saved_target = ts._LIVE['target']
+        try:
+            ts._LIVE['target'] = 4.0
+            self.assertEqual(ts._live_stale_limit(), 8.0)
+            ts._LIVE['target'] = 6.0
+            self.assertEqual(ts._live_stale_limit(), 12.0)
+        finally:
+            ts._LIVE['target'] = saved_target
+
+        now = time.time()
+        with ts._LIVE_LOCK:
+            saved = dict(ts._LIVE)
+            ts._LIVE.update({
+                'busy': False, 'last_try': 0.0, 'last_full': now,
+                'changed_at': now, 'started_at': now, 'target': 4.0,
+                'failures': 0, 'full_busy': False, 'full_retry': 0,
+                'generation': 1,
+            })
+        with ts._TICKET_LOCK:
+            saved_ticket = dict(ts._TICKET)
+            ts._TICKET.update({'url': 'https://example.invalid/p/x',
+                               'referer': 'https://example.invalid/'})
+        saved_refresh = ts._refresh_stream
+        ts._refresh_stream = lambda gen=None: None
+        try:
+            ts._live_update()
+            self.assertEqual(ts._LIVE['failures'], 1)
+            self.assertFalse(ts._LIVE['busy'])
+        finally:
+            ts._refresh_stream = saved_refresh
+            with ts._LIVE_LOCK:
+                ts._LIVE.clear()
+                ts._LIVE.update(saved)
+            with ts._TICKET_LOCK:
+                ts._TICKET.clear()
+                ts._TICKET.update(saved_ticket)
 
     def test_cdn_index_playlist_builder(self):
         text = sc._cdn_playlist_from_index(json.dumps(CDN_INDEX_SAMPLE))

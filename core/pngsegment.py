@@ -272,6 +272,32 @@ def _decode_shalp_alpha(chunk):
     return body
 
 
+def _extract_embedded_ts(data):
+    """Estrae un MPEG-TS accodato a un PNG fittizio (header + IEND).
+
+    Alcuni provider antepongono al segmento un PNG valido di 1x1 pixel: i
+    pixel non contengono il video, che invece segue i chunk PNG e precede
+    l'IEND finale. Cerchiamo una catena di pacchetti con sync 0x47 ogni 188
+    byte, così i dati casuali non vengono scambiati per un flusso TS.
+    """
+    size = len(data)
+    if size < 188 * 4:
+        return None
+    position = data.find(b'\x47')
+    while 0 <= position and position + 188 * 4 <= size:
+        if (data[position + 188] == 0x47
+                and data[position + 376] == 0x47
+                and data[position + 564] == 0x47
+                and data[position + 752] == 0x47):
+            end = position
+            while end + 188 <= size and data[end] == 0x47:
+                end += 188
+            if end - position >= 188 * 4:
+                return data[position:end]
+        position = data.find(b'\x47', position + 1)
+    return None
+
+
 def _decode_webp_alpha(data):
     """Decodifica un WebP SHALP01 restituendo il TS, o None se non valido."""
     if len(data) < 12 or data[:4] != b'RIFF' or data[8:12] != b'WEBP':
@@ -389,5 +415,10 @@ def decode_segment(data):
         payload = _trim_ts(payload)
     elif payload.startswith(_TIKTOK_MAGIC):
         payload = _trim_ts(_unwrap_tiktok(payload))
+
+    if payload[:1] != b'\x47':
+        embedded = _extract_embedded_ts(data)
+        if embedded is not None:
+            return embedded
 
     return payload

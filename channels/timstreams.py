@@ -1451,6 +1451,18 @@ _build_playlist = hlsplaylist.build_playlist
 _merge_window = hlsplaylist.merge_window
 
 
+def _live_stale_limit():
+    """Da quanti secondi una finestra ferma va considerata bloccata.
+
+    Una finestra contiene quattro segmenti: se non avanza per metà della sua
+    durata il player rischia di restare a secco. Sui canali (4 s per segmento)
+    sono 8 s; sugli eventi (6 s) 12 s.
+    """
+    with _LIVE_LOCK:
+        target = _LIVE['target'] or 4.0
+    return max(6.0, 2.0 * target)
+
+
 def _live_publish(text, base_url):
     """Unisce la nuova finestra video e aggiorna la playlist locale.
 
